@@ -1,0 +1,298 @@
+"""Unit tests for vault_memory_mcp.index."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from vault_memory_mcp.errors import ERR_INVALID_INPUT, VaultMemoryError
+from vault_memory_mcp.index import VaultIndex, sanitize_fts_query
+from vault_memory_mcp.vault import atomic_write_text, resolve_note_path, serialize_note
+
+
+def _write_note(
+    vault_root: Path,
+    *,
+    note_id: str,
+    note_type: str,
+    title: str,
+    body: str,
+    status: str = "active",
+    tags: list[str] | None = None,
+    aliases: list[str] | None = None,
+    updated_at: str = "2026-12-01T10:00:00Z",
+    archived_at: str | None = None,
+    archive_reason: str | None = None,
+) -> Path:
+    path = resolve_note_path(vault_root, note_type, note_id)
+    text = serialize_note(
+        note_id=note_id,
+        note_type=note_type,
+        title=title,
+        status=status,
+        tags=tags or [],
+        aliases=aliases or [],
+        updated_at=updated_at,
+        body=body,
+        archived_at=archived_at,
+        archive_reason=archive_reason,
+    )
+    atomic_write_text(path, text)
+    return path
+
+
+@pytest.mark.parametrize(
+    "raw_query",
+    [
+        "",
+        "   ",
+        "---",
+        '"""',
+        "''",
+        "***",
+        "((()))",
+        "AND OR NOT NEAR",
+        "NOT",
+        "pgbouncer-tx-pool",
+        "v2.4.1",
+        "ERR_RATE_LIMIT AND (NOT foo:bar/baz* ^2)",
+        "the and of or",
+        "café-naïve:query_1",
+    ],
+)
+def test_sanitize_fts_query_never_raises_operational_error(
+    tmp_path: Path, raw_query: str
+) -> None:
+    _write_note(
+        tmp_path,
+        note_id="dec-fts",
+        note_type="decision",
+        title="ERR_RATE_LIMIT AND NOT NEAR OR pgbouncer-tx-pool v2.4.1",
+        body="Testing café naïve query_1 with operators AND OR NOT NEAR.",
+        tags=["rate-limit"],
+        aliases=["tx pool"],
+    )
+    sanitized = sanitize_fts_query(raw_query)
+    assert isinstance(sanitized, str)
+    with VaultIndex(tmp_path) as idx:
+        idx.sync()
+        results = idx.search(raw_query)
+        assert isinstance(results, list)
+
+
+def test_sanitize_fts_query_rules() -> None:
+    assert sanitize_fts_query("") == ""
+    assert sanitize_fts_query("...---***") == ""
+    assert sanitize_fts_query("ERR_RATE_LIMIT") == '"ERR_RATE_LIMIT"'
+    assert sanitize_fts_query("pgbouncer-tx-pool") == '"pgbouncer" OR "tx" OR "pool"'
+    # Stopwords stripped only when >=1 non-stopword remains
+    assert sanitize_fts_query("the database AND lock") == '"database" OR "lock"'
+    assert sanitize_fts_query("AND OR NOT") == '"AND" OR "OR" OR "NOT"'
+
+
+def test_weighted_bm25_and_tie_breakers(tmp_path: Path) -> None:
+    # Include background corpus notes so IDF > 0 (not clamped to 1e-6).
+    for i in range(6):
+        _write_note(
+            tmp_path,
+            note_id=f"bg-{i}",
+            note_type="log",
+            title=f"Background note {i}",
+            body=f"Unrelated telemetry entry {i}.",
+        )
+    _write_note(
+        tmp_path,
+        note_id="n-body",
+        note_type="log",
+        title="Unrelated log",
+        body="We observed pgbouncer latency spikes.",
+        updated_at="2026-12-05T10:00:00Z",
+    )
+    _write_note(
+        tmp_path,
+        note_id="n-tags",
+        note_type="decision",
+        title="Unrelated decision",
+        tags=["pgbouncer"],
+        body="Short note.",
+        updated_at="2026-12-05T10:00:00Z",
+    )
+    _write_note(
+        tmp_path,
+        note_id="n-alias",
+        note_type="decision",
+        title="Connection pooling choice",
+        aliases=["pgbouncer"],
+        body="Short note.",
+        updated_at="2026-12-05T10:00:00Z",
+    )
+    _write_note(
+        tmp_path,
+        note_id="n-title",
+        note_type="decision",
+        title="Configure pgbouncer pooling",
+        body="Short note.",
+        updated_at="2026-12-01T10:00:00Z",
+    )
+
+    with VaultIndex(tmp_path) as idx:
+        idx.sync()
+        results = idx.search("pgbouncer", limit=10)
+        assert [r["id"] for r in results] == ["n-title", "n-alias", "n-tags", "n-body"]
+        assert all(r["score"] > 0 for r in results)
+
+    # Verify tie-break order: updated_at DESC, id ASC for identical scores
+    tie_dir = tmp_path / "ties"
+    for nid, ts in [
+        ("tie-b", "2026-12-01T10:00:00Z"),
+        ("tie-a", "2026-12-01T10:00:00Z"),
+        ("tie-newer", "2026-12-09T10:00:00Z"),
+    ]:
+        _write_note(
+            tie_dir,
+            note_id=nid,
+            note_type="log",
+            title="Identical match",
+            body="Same exact token_tie_check text.",
+            updated_at=ts,
+        )
+    _write_note(
+        tie_dir,
+        note_id="tie-bg1",
+        note_type="log",
+        title="Filler one",
+        body="Unrelated.",
+    )
+    _write_note(
+        tie_dir,
+        note_id="tie-bg2",
+        note_type="log",
+        title="Filler two",
+        body="Unrelated.",
+    )
+    _write_note(
+        tie_dir,
+        note_id="tie-bg3",
+        note_type="log",
+        title="Filler three",
+        body="Unrelated.",
+    )
+    _write_note(
+        tie_dir,
+        note_id="tie-bg4",
+        note_type="log",
+        title="Filler four",
+        body="Unrelated.",
+    )
+    with VaultIndex(tie_dir) as idx_tie:
+        idx_tie.sync()
+        tie_results = idx_tie.search("token_tie_check", limit=10)
+        assert [r["id"] for r in tie_results] == ["tie-newer", "tie-a", "tie-b"]
+
+
+def test_incremental_sync_and_deletion(tmp_path: Path) -> None:
+    p1 = _write_note(
+        tmp_path,
+        note_id="proj-alpha",
+        note_type="project",
+        title="Helios Alpha",
+        body="Initial body content.",
+    )
+    p2 = _write_note(
+        tmp_path,
+        note_id="log-beta",
+        note_type="log",
+        title="Beta log",
+        body="Beta run details.",
+    )
+
+    with VaultIndex(tmp_path) as idx:
+        s1 = idx.sync()
+        assert s1 == {"indexed": 2, "skipped": 0, "removed": 0, "total": 2}
+
+        s2 = idx.sync()
+        assert s2 == {"indexed": 0, "skipped": 2, "removed": 0, "total": 2}
+
+        # Touch mtime without changing bytes -> should still skip re-parse
+        stat = p1.stat()
+        os.utime(p1, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        s3 = idx.sync()
+        assert s3 == {"indexed": 0, "skipped": 2, "removed": 0, "total": 2}
+
+        # Modify content -> only p1 re-indexed
+        _write_note(
+            tmp_path,
+            note_id="proj-alpha",
+            note_type="project",
+            title="Helios Alpha",
+            body="Updated body with WAL_SYNC_MODE.",
+        )
+        s4 = idx.sync()
+        assert s4 == {"indexed": 1, "skipped": 1, "removed": 0, "total": 2}
+        assert len(idx.search("WAL_SYNC_MODE")) == 1
+
+        # Delete p2 -> removed from index
+        p2.unlink()
+        s5 = idx.sync()
+        assert s5 == {"indexed": 0, "skipped": 1, "removed": 1, "total": 1}
+        assert idx.search("Beta") == []
+        assert idx.stats()["last_sync_at"] is not None
+
+
+def test_filters_snippets_and_backlinks(tmp_path: Path) -> None:
+    long_body = ("prefix word " * 40) + "target_token_here " + ("suffix word " * 40)
+    _write_note(
+        tmp_path,
+        note_id="dec-active",
+        note_type="decision",
+        title="Active Rate Limiter",
+        aliases=["Rate Limit Policy"],
+        tags=["Api", "Security"],
+        body=long_body,
+    )
+    _write_note(
+        tmp_path,
+        note_id="dec-old",
+        note_type="decision",
+        title="Old Rate Limiter",
+        status="archived",
+        archived_at="2026-12-02T10:00:00Z",
+        archive_reason="Superseded by dec-active",
+        tags=["api"],
+        body="target_token_here in archived note.",
+    )
+    _write_note(
+        tmp_path,
+        note_id="proj-gateway",
+        note_type="project",
+        title="API Gateway",
+        body="Uses [[Rate Limit Policy]] for throttling.",
+    )
+
+    with VaultIndex(tmp_path) as idx:
+        idx.sync()
+
+        active_hits = idx.search("target_token_here", snippet_chars=120)
+        assert [h["id"] for h in active_hits] == ["dec-active"]
+        assert len(active_hits[0]["snippet"]) <= 120
+        assert len(active_hits[0]["snippet"]) < len(long_body)
+
+        archived_hits = idx.search("target_token_here", status="archived")
+        assert [h["id"] for h in archived_hits] == ["dec-old"]
+
+        all_hits = idx.search("target_token_here", status="all")
+        assert {h["id"] for h in all_hits} == {"dec-active", "dec-old"}
+
+        tag_hits = idx.search("target_token_here", tags=["API", "security"])
+        assert [h["id"] for h in tag_hits] == ["dec-active"]
+
+        assert idx.search("target_token_here", note_type="log") == []
+
+        backlinks = idx.get_backlinks("dec-active")
+        assert backlinks == ["proj-gateway"]
+
+        with pytest.raises(VaultMemoryError) as exc_info:
+            idx.search("target_token_here", status="invalid")
+        assert exc_info.value.code == ERR_INVALID_INPUT

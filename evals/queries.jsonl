@@ -1,0 +1,30 @@
+{"id": "q01", "bucket": "exact_technical", "query": "ERR_DOUBLE_ENTRY_MISMATCH", "expected_ids": ["proj-billing-ledger"], "stale_ids": []}
+{"id": "q02", "bucket": "exact_technical", "query": "X-Helios-Trace-Id TLS_MIN_VERSION", "expected_ids": ["proj-edge-gateway"], "stale_ids": []}
+{"id": "q03", "bucket": "exact_technical", "query": "INGEST_BATCH_MAX_BYTES", "expected_ids": ["proj-event-ingest"], "stale_ids": []}
+{"id": "q04", "bucket": "exact_technical", "query": "ERR_TENANT_SUSPENDED JWKS_ROTATION_DAYS", "expected_ids": ["proj-identity-core"], "stale_ids": []}
+{"id": "q05", "bucket": "exact_technical", "query": "ERR_CHUNK_CHECKSUM SNAPSHOT_SHA256_VERIFY", "expected_ids": ["proj-artifact-vault"], "stale_ids": []}
+{"id": "q06", "bucket": "exact_technical", "query": "INDEX_DEBOUNCE_MS ERR_STALE_ETAG", "expected_ids": ["proj-knowledge-index"], "stale_ids": []}
+{"id": "q07", "bucket": "exact_technical", "query": "BUF_BREAKING_STRICT PROTO_RESERVED_TAGS", "expected_ids": ["pref-protobuf-compat"], "stale_ids": []}
+{"id": "q08", "bucket": "exact_technical", "query": "v2.4.1 ERR_POISON_MSG", "expected_ids": ["log-v241-outage-postmortem"], "stale_ids": []}
+{"id": "q09", "bucket": "exact_technical", "query": "PREPARED_STMT_MODE pgbouncer-tx-pool", "expected_ids": ["log-pgbouncer-rollout-notes"], "stale_ids": []}
+{"id": "q10", "bucket": "exact_technical", "query": "SYN_BACKLOG_DROP ERR_UPSTREAM_TIMEOUT", "expected_ids": ["log-slo-burn-incident"], "stale_ids": []}
+{"id": "q11", "bucket": "stale_superseded", "query": "PostgreSQL connection pooling strategy per microservice pod", "expected_ids": ["dec-pgbouncer-tx-pool"], "stale_ids": ["dec-direct-pg-connections"]}
+{"id": "q12", "bucket": "stale_superseded", "query": "API gateway rate limiting algorithm and token bucket policy", "expected_ids": ["dec-redis-sliding-window"], "stale_ids": ["dec-token-bucket-local"]}
+{"id": "q13", "bucket": "stale_superseded", "query": "write-ahead log durability flush interval WAL_SYNC_MODE", "expected_ids": ["dec-wal-fsync-batched"], "stale_ids": ["dec-wal-sync-every-write"]}
+{"id": "q14", "bucket": "stale_superseded", "query": "JWT signing algorithm and access token TTL policy", "expected_ids": ["dec-short-lived-jwt-ed25519"], "stale_ids": ["dec-long-lived-hs256-jwt"]}
+{"id": "q15", "bucket": "stale_superseded", "query": "internal service-to-service RPC transport and payload serialization", "expected_ids": ["dec-grpc-protobuf-v3"], "stale_ids": ["dec-internal-rest-json"]}
+{"id": "q16", "bucket": "stale_superseded", "query": "distributed tracing sampling and telemetry export pipeline", "expected_ids": ["dec-otel-tail-sampling"], "stale_ids": ["dec-statsd-100pct-traces"]}
+{"id": "q17", "bucket": "stale_superseded", "query": "cold artifact object storage replication and backup bucket", "expected_ids": ["dec-r2-dual-region-sync"], "stale_ids": ["dec-single-region-s3-archive"]}
+{"id": "q18", "bucket": "stale_superseded", "query": "full-text search indexing engine for knowledge notes", "expected_ids": ["dec-sqlite-fts5-porter"], "stale_ids": ["dec-regex-file-scan"]}
+{"id": "q19", "bucket": "stale_superseded", "query": "message queue broker and dead-letter retry backpressure", "expected_ids": ["dec-nats-jetstream-dlq"], "stale_ids": ["dec-rabbitmq-unbounded-retry"]}
+{"id": "q20", "bucket": "stale_superseded", "query": "runtime feature flag evaluation and progressive rollout toggles", "expected_ids": ["dec-edge-kv-flag-eval"], "stale_ids": ["dec-static-env-flags"]}
+{"id": "q21", "bucket": "paraphrase_hard", "query": "how do engineers get paged when request latency spikes", "expected_ids": ["proj-observability-mesh"], "stale_ids": []}
+{"id": "q22", "bucket": "paraphrase_hard", "query": "safely shifting live users onto a new release", "expected_ids": ["proj-canary-router"], "stale_ids": []}
+{"id": "q23", "bucket": "paraphrase_hard", "query": "avoiding duplicate side effects when mobile clients retry", "expected_ids": ["pref-idempotent-mutations"], "stale_ids": []}
+{"id": "q24", "bucket": "paraphrase_hard", "query": "hiding sensitive customer data from application logs", "expected_ids": ["pref-structured-json-logs"], "stale_ids": []}
+{"id": "q25", "bucket": "paraphrase_hard", "query": "changing database columns without taking the site offline", "expected_ids": ["pref-sql-migrations-zero-downtime"], "stale_ids": []}
+{"id": "q26", "bucket": "paraphrase_hard", "query": "how fast SSDs write under heavy load", "expected_ids": ["log-nvme-wear-benchmark"], "stale_ids": []}
+{"id": "q27", "bucket": "paraphrase_hard", "query": "surviving sudden machine restarts with uncorrupted disk metadata", "expected_ids": ["pref-atomic-config-writes"], "stale_ids": []}
+{"id": "q28", "bucket": "paraphrase_hard", "query": "letting running user requests finish when scaling down servers", "expected_ids": ["pref-graceful-shutdown-drain"], "stale_ids": []}
+{"id": "q29", "bucket": "paraphrase_hard", "query": "why fresh worker instances are sluggish during the first minute", "expected_ids": ["log-cold-start-profiling"], "stale_ids": []}
+{"id": "q30", "bucket": "paraphrase_hard", "query": "servers disagreeing about the current wall time across datacenters", "expected_ids": ["log-clock-skew-drift"], "stale_ids": []}

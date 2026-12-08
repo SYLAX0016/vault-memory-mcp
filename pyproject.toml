@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vault-memory-mcp"
+version = "0.1.0"
+description = "Local-first Markdown/Obsidian-compatible persistent memory MCP server with SQLite FTS5 indexing."
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6.0",
+    "pillow>=10.0.0",
+]
+
+[project.scripts]
+vault-memory-mcp = "vault_memory_mcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vault_memory_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100

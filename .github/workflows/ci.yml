@@ -33,7 +33,7 @@ jobs:
         run: ruff check .
 
       - name: Run pytest test suite
-        run: pytest -v
+        run: python -m pytest -v
 
       - name: Run retrieval eval with threshold assertions
         run: python evals/run_eval.py --assert-thresholds

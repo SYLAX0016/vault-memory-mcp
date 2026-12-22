@@ -217,6 +217,16 @@ def test_incremental_sync_and_deletion(tmp_path: Path) -> None:
         s2 = idx.sync()
         assert s2 == {"indexed": 0, "skipped": 2, "removed": 0, "total": 2}
 
+        # No-op sync still refreshes last_sync_at
+        conn = idx._ensure_conn()
+        with conn:
+            conn.execute(
+                "UPDATE index_state SET value = ? WHERE key = 'last_sync_at'",
+                ("2020-01-01T00:00:00Z",),
+            )
+        assert idx.sync() == {"indexed": 0, "skipped": 2, "removed": 0, "total": 2}
+        assert idx.stats()["last_sync_at"] != "2020-01-01T00:00:00Z"
+
         # Touch mtime without changing bytes -> should still skip re-parse
         stat = p1.stat()
         os.utime(p1, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))

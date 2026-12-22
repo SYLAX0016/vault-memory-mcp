@@ -474,15 +474,10 @@ class VaultIndex:
             rel_path: (path, mtime_ns, size_bytes)
             for path, rel_path, mtime_ns, size_bytes in disk_entries
         }
-        has_last_sync = (
-            conn.execute("SELECT 1 FROM index_state WHERE key = 'last_sync_at'").fetchone()
-            is not None
-        )
 
         removed_count = 0
         indexed_count = 0
         skipped_count = 0
-        metadata_touched = False
         skipped_errors: list[dict[str, str]] = []
         duplicate_ids_sets: dict[str, set[str]] = {}
 
@@ -514,7 +509,6 @@ class VaultIndex:
                                 "UPDATE notes_meta SET mtime_ns = ?, size_bytes = ? WHERE id = ?",
                                 (mtime_ns, size_bytes, existing["id"]),
                             )
-                            metadata_touched = True
                             skipped_count += 1
                             continue
 
@@ -540,8 +534,7 @@ class VaultIndex:
                     msg = self._sanitize_sync_error(raw_msg, file_path, rel_path)
                     skipped_errors.append({"path": rel_path, "error": msg})
 
-            if indexed_count > 0 or removed_count > 0 or metadata_touched or not has_last_sync:
-                self._set_last_sync(conn, utc_now_iso())
+            self._set_last_sync(conn, utc_now_iso())
 
         self.last_sync_errors = skipped_errors
         self.last_sync_duplicate_ids = {

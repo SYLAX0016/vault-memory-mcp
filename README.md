@@ -16,40 +16,40 @@ Most agent memory layers force a bad trade-off between an opaque vector database
 
 ## Benchmark
 
-Measured offline on the included 40-note vault (`evals/sample_vault`) and 40-query suite (`evals/queries.jsonl`, keeping the original 30 queries plus 10 `ranking_disambiguation` queries fixed prior to measurement) via `python evals/run_eval.py --assert-thresholds`. MCP latency is measured end-to-end with `store.search()`, including incremental `sync()`.
+Measured offline on the included 40-note vault (`evals/sample_vault`) and 40-query suite (`evals/queries.jsonl`, keeping the original 30 queries plus 10 `ranking_disambiguation` queries fixed prior to measurement) via 5 consecutive runs of `python evals/run_eval.py --assert-thresholds` (all 5/5 passed). MCP latency is measured end-to-end with `store.search()`, including incremental `sync()` (which updates `last_sync_at` on every sync). P95 Latency columns report **median (min–max)** across the 5 runs rather than a single selected run.
 
-### Global Comparison
+### Global Comparison (5 runs)
 
-| Method | Recall@3 | MRR | Stale-Leak Rate (%) | Token Reduction (%) | P95 Latency (ms) |
+| Method | Recall@3 | MRR | Stale-Leak Rate (%) | Token Reduction (%) | P95 Latency median (min–max ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Full-Context Dump | 1.000 | 0.068 | 25.0% | 0.0% | 0.01 |
-| Naive Grep | 0.900 | 0.750 | 25.0% | 93.3% | 5.53 |
-| Grep (active only) | 0.900 | 0.887 | 0.0% | 93.4% | 2.57 |
-| Vault Memory MCP | 0.900 | 0.900 | 0.0% | 96.6% | 11.18 |
+| Full-Context Dump | 1.000 | 0.068 | 25.0% | 0.0% | 0.02 (0.01–0.03) |
+| Naive Grep | 0.900 | 0.750 | 25.0% | 93.3% | 5.79 (3.79–7.50) |
+| Grep (active only) | 0.900 | 0.887 | 0.0% | 93.4% | 3.13 (2.48–5.57) |
+| Vault Memory MCP | 0.900 | 0.900 | 0.0% | 96.6% | 12.99 (8.58–19.46) |
 
-### Vault Memory MCP — Per-Bucket Breakdown
+### Vault Memory MCP — Per-Bucket Breakdown (5 runs)
 
-| Bucket | Queries | Recall@3 | MRR | Stale-Leak Rate (%) | Token Reduction (%) | P95 Latency (ms) |
+| Bucket | Queries | Recall@3 | MRR | Stale-Leak Rate (%) | Token Reduction (%) | P95 Latency median (min–max ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| exact_technical | 10 | 1.000 | 1.000 | 0.0% | 97.8% | 11.55 |
-| stale_superseded | 10 | 1.000 | 1.000 | 0.0% | 96.1% | 10.63 |
-| paraphrase_hard | 10 | 0.600 | 0.600 | 0.0% | 96.3% | 11.18 |
-| ranking_disambiguation | 10 | 1.000 | 1.000 | 0.0% | 96.0% | 11.45 |
+| exact_technical | 10 | 1.000 | 1.000 | 0.0% | 97.8% | 14.66 (8.10–23.89) |
+| stale_superseded | 10 | 1.000 | 1.000 | 0.0% | 96.1% | 10.94 (7.95–47.70) |
+| paraphrase_hard | 10 | 0.600 | 0.600 | 0.0% | 96.3% | 13.46 (8.58–19.45) |
+| ranking_disambiguation | 10 | 1.000 | 1.000 | 0.0% | 96.0% | 11.64 (8.06–41.12) |
 
-### Grep (active only) — Per-Bucket Breakdown
+### Grep (active only) — Per-Bucket Breakdown (5 runs)
 
-| Bucket | Queries | Recall@3 | MRR | Stale-Leak Rate (%) | Token Reduction (%) | P95 Latency (ms) |
+| Bucket | Queries | Recall@3 | MRR | Stale-Leak Rate (%) | Token Reduction (%) | P95 Latency median (min–max ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| exact_technical | 10 | 1.000 | 1.000 | 0.0% | 95.9% | 1.32 |
-| stale_superseded | 10 | 1.000 | 1.000 | 0.0% | 92.4% | 2.57 |
-| paraphrase_hard | 10 | 0.600 | 0.600 | 0.0% | 93.0% | 15.87 |
-| ranking_disambiguation | 10 | 1.000 | 0.950 | 0.0% | 92.4% | 1.18 |
+| exact_technical | 10 | 1.000 | 1.000 | 0.0% | 95.9% | 6.25 (2.45–47.01) |
+| stale_superseded | 10 | 1.000 | 1.000 | 0.0% | 92.4% | 2.85 (2.09–4.35) |
+| paraphrase_hard | 10 | 0.600 | 0.600 | 0.0% | 93.0% | 3.65 (3.13–6.32) |
+| ranking_disambiguation | 10 | 1.000 | 0.950 | 0.0% | 92.4% | 8.10 (1.81–251.47) |
 
 ```text
-Queries: 40 | Baseline full-dump tokens/query: 8337.2 | Total runtime: 0.858s
+Queries: 40 | Baseline full-dump tokens/query: 8337.2 | Total runtime median: 0.839s (range: 0.740–2.103s) | Passed: 5/5
 ```
 
-> **Honest benchmark notes:** Adding an active-only grep baseline narrows the retrieval-quality gap considerably on this 40-note corpus: both `Grep (active only)` and `Vault Memory MCP` tie on Recall@3 (`0.900`) and Stale-Leak Rate (`0.0%`), while MCP edges ahead on MRR (`0.900` vs `0.887`, driven by `1.000` vs `0.950` on `ranking_disambiguation`) and token reduction (`96.6%` vs `93.4%`, via bounded 240-char snippets instead of full raw files). Because `store.search()` includes an incremental `os.scandir()` `sync()` on every call while the grep baselines scan an in-memory corpus, `Grep (active only)` is faster on this 40-note benchmark (`2.57 ms` vs `11.18 ms` P95; Windows NTFS/scheduler stalls can also produce occasional multi-hundred-millisecond outliers). Purely paraphrased queries (`paraphrase_hard`: `0.600` Recall@3 / MRR) remain the main limitation of dependency-free lexical matching.
+> **Honest benchmark notes:** Against `Grep (active only)` on this 40-note vault, `Vault Memory MCP` **ties on Recall@3 (`0.900` vs `0.900`) and Stale-Leak Rate (`0.0%`), has only a minimal edge in MRR (`0.900` vs `0.887`; `1.000` vs `0.950` on `ranking_disambiguation`), and has worse P95 latency (`12.99 ms`, range `8.58–19.46 ms`, vs `3.13 ms`, range `2.48–5.57 ms`)** because every `store.search()` runs an incremental `os.scandir()` `sync()` and updates `last_sync_at` while the grep baselines scan an in-memory corpus. Its clearest advantage over active-only grep here is higher token reduction (`96.6%` vs `93.4%`) via bounded 240-char snippets instead of full raw files, alongside write safety (`expected_sha256` CAS, duplicate guard, locking). Updating `last_sync_at` on every sync was kept because micro-benchmarking measured only `0.124 ms` median (`0.392 ms` P95) overhead. Purely paraphrased queries (`paraphrase_hard`: `0.600` Recall@3 / MRR) remain the main limitation of dependency-free lexical matching, and Windows NTFS/scheduler stalls can still produce occasional multi-hundred-millisecond outliers (as seen in the `Grep (active only)` `ranking_disambiguation` max of `251.47 ms`).
 
 ## Quickstart
 

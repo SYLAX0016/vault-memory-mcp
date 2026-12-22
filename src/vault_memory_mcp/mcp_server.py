@@ -81,7 +81,8 @@ def create_mcp_server(
         name="vault-memory-mcp",
         instructions=(
             "Local-first Markdown persistent memory vault. "
-            "Search first with memory_search, read selectively with memory_read, "
+            "Search with memory_search or browse recent notes with memory_list, "
+            "read selectively with memory_read, "
             "and pass expected_sha256 when updating or archiving notes."
         ),
     )
@@ -102,6 +103,28 @@ def create_mcp_server(
             forbidden_roots,
             lambda store: store.search(
                 query,
+                note_type=note_type,
+                tags=tags,
+                status=status,
+                limit=limit,
+                snippet_chars=snippet_chars,
+            ),
+        )
+
+    @server.tool()
+    def memory_list(
+        note_type: str | None = None,
+        tags: list[str] | None = None,
+        status: str = "active",
+        limit: int = 10,
+        snippet_chars: int = 240,
+    ) -> dict[str, Any]:
+        """List indexed Markdown notes ordered by updated_at descending with bounded snippets."""
+        return _execute_store_op(
+            resolved_vault,
+            resolved_db,
+            forbidden_roots,
+            lambda store: store.list_recent(
                 note_type=note_type,
                 tags=tags,
                 status=status,

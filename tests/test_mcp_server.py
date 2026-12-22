@@ -41,11 +41,21 @@ def test_tool_registration_and_schemas(tmp_path: Path) -> None:
     by_name = {tool.name: tool for tool in tools}
     assert set(by_name.keys()) == {
         "memory_search",
+        "memory_list",
         "memory_read",
         "memory_upsert",
         "memory_archive",
         "memory_stats",
     }
+
+    assert set(by_name["memory_list"].input_schema["properties"].keys()) == {
+        "note_type",
+        "tags",
+        "status",
+        "limit",
+        "snippet_chars",
+    }
+    assert by_name["memory_list"].input_schema.get("required", []) == []
 
     assert set(by_name["memory_search"].input_schema["properties"].keys()) == {
         "query",
@@ -154,6 +164,25 @@ def test_mcp_tools_end_to_end_lifecycle(tmp_path: Path) -> None:
         assert len(search_res["results"]) == 1
         assert search_res["results"][0]["id"] == "dec-pgbouncer"
         assert len(search_res["results"][0]["snippet"]) <= 80
+
+        # List recent notes with optional filters
+        list_res = _extract_payload(
+            await server.call_tool(
+                "memory_list",
+                {"limit": 5, "snippet_chars": 80},
+            )
+        )
+        assert list_res["total_indexed"] == 2
+        assert {item["id"] for item in list_res["results"]} == {"proj-helios", "dec-pgbouncer"}
+        assert all(len(item["snippet"]) <= 80 for item in list_res["results"])
+
+        list_filtered = _extract_payload(
+            await server.call_tool(
+                "memory_list",
+                {"note_type": "decision", "tags": ["postgres"]},
+            )
+        )
+        assert [item["id"] for item in list_filtered["results"]] == ["dec-pgbouncer"]
 
         # Read full with links and backlinks
         read_decision = _extract_payload(
@@ -338,6 +367,7 @@ def test_mcp_protocol_in_memory_session_roundtrip(tmp_path: Path) -> None:
                     tools_res = await session.list_tools()
                     assert {t.name for t in tools_res.tools} == {
                         "memory_search",
+                        "memory_list",
                         "memory_read",
                         "memory_upsert",
                         "memory_archive",
@@ -431,6 +461,8 @@ def test_cli_accepts_vault_before_and_after_subcommand(tmp_path: Path) -> None:
         ["mcp-serve", "--vault", str(tmp_path)],
         ["--vault", str(tmp_path), "reindex"],
         ["reindex", "--vault", str(tmp_path)],
+        ["--vault", str(tmp_path), "list", "--limit", "3"],
+        ["list", "--vault", str(tmp_path), "--type", "log"],
     ):
         args = parser.parse_args(argv)
         vault_root, db_path = cli._resolve_paths(args)

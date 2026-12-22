@@ -48,6 +48,20 @@ def _handle_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_list(args: argparse.Namespace) -> int:
+    vault_root, db_path = _resolve_paths(args)
+    with MemoryStore(vault_root, db_path=db_path) as store:
+        result = store.list_recent(
+            note_type=args.note_type,
+            tags=args.tags,
+            status=args.status,
+            limit=args.limit,
+            snippet_chars=args.snippet_chars,
+        )
+        _print_json(result)
+    return 0
+
+
 def _handle_read(args: argparse.Namespace) -> int:
     vault_root, db_path = _resolve_paths(args)
     with MemoryStore(vault_root, db_path=db_path) as store:
@@ -184,6 +198,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--snippet-chars", type=int, default=240, help="Maximum snippet character length."
     )
     p_search.set_defaults(handler=_handle_search)
+
+    p_list = subparsers.add_parser(
+        "list", parents=[common], help="List indexed notes ordered by most recently updated."
+    )
+    p_list.add_argument("--type", dest="note_type", default=None, help="Filter by note type.")
+    p_list.add_argument(
+        "--tag", dest="tags", action="append", default=None, help="Required tag (repeatable)."
+    )
+    p_list.add_argument(
+        "--status",
+        default="active",
+        choices=["active", "archived", "all"],
+        help="Filter by status (default: active).",
+    )
+    p_list.add_argument("--limit", type=int, default=10, help="Maximum results to return.")
+    p_list.add_argument(
+        "--snippet-chars", type=int, default=240, help="Maximum snippet character length."
+    )
+    p_list.set_defaults(handler=_handle_list)
 
     p_read = subparsers.add_parser("read", parents=[common], help="Read a note by id.")
     p_read.add_argument("note_id", help="Target note identifier.")

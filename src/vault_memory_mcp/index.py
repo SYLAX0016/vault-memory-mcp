@@ -85,6 +85,93 @@ STOPWORDS: frozenset[str] = frozenset(
         "with",
         "you",
         "your",
+        # Spanish stopwords
+        "al",
+        "como",
+        "con",
+        "contra",
+        "cual",
+        "cuando",
+        "de",
+        "del",
+        "desde",
+        "donde",
+        "el",
+        "ella",
+        "ellas",
+        "ellos",
+        "en",
+        "entre",
+        "era",
+        "es",
+        "esa",
+        "esas",
+        "ese",
+        "eso",
+        "esos",
+        "esta",
+        "estaba",
+        "estado",
+        "estan",
+        "están",
+        "estas",
+        "este",
+        "esto",
+        "estos",
+        "fue",
+        "fueron",
+        "ha",
+        "hacia",
+        "han",
+        "hasta",
+        "hay",
+        "la",
+        "las",
+        "le",
+        "les",
+        "lo",
+        "los",
+        "mas",
+        "más",
+        "me",
+        "mi",
+        "mis",
+        "muy",
+        "ni",
+        "nos",
+        "o",
+        "para",
+        "pero",
+        "por",
+        "porque",
+        "que",
+        "qué",
+        "quien",
+        "quién",
+        "se",
+        "sea",
+        "ser",
+        "si",
+        "sí",
+        "sin",
+        "sobre",
+        "son",
+        "su",
+        "sus",
+        "tambien",
+        "también",
+        "te",
+        "tiene",
+        "tienen",
+        "tu",
+        "tus",
+        "un",
+        "una",
+        "unas",
+        "uno",
+        "unos",
+        "y",
+        "ya",
     }
 )
 
@@ -464,6 +551,82 @@ class VaultIndex:
                     "score": score,
                     "updated_at": row["updated_at"],
                     "snippet": _build_snippet(row["body"], query_tokens, snippet_chars),
+                }
+            )
+            if len(results) >= effective_limit:
+                break
+
+        return results
+
+    def list_recent(
+        self,
+        *,
+        note_type: str | None = None,
+        tags: list[str] | None = None,
+        status: str = "active",
+        limit: int = 10,
+        snippet_chars: int = 240,
+    ) -> list[dict[str, Any]]:
+        """List indexed notes ordered by updated_at descending with optional filters."""
+        if note_type is not None:
+            validate_note_type(note_type)
+        if status not in ("active", "archived", "all"):
+            raise VaultMemoryError(
+                ERR_INVALID_INPUT,
+                f"Invalid status filter {status!r}. Expected 'active', 'archived', or 'all'.",
+                {"status": status},
+            )
+
+        effective_limit = max(1, int(limit))
+        required_tags = {t.strip().lower() for t in (tags or []) if t and t.strip()}
+
+        where_clauses: list[str] = []
+        params: list[Any] = []
+        if status != "all":
+            where_clauses.append("m.status = ?")
+            params.append(status)
+        if note_type is not None:
+            where_clauses.append("m.type = ?")
+            params.append(note_type)
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        sql = f"""
+            SELECT
+                m.id,
+                m.title,
+                m.type,
+                m.status,
+                m.updated_at,
+                m.tags_json,
+                f.body
+            FROM notes_meta AS m
+            JOIN notes_fts AS f ON f.id = m.id
+            {where_sql}
+            ORDER BY m.updated_at DESC, m.id ASC
+        """
+        if not required_tags:
+            sql += " LIMIT ?"
+            params.append(effective_limit)
+
+        conn = self._ensure_conn()
+        rows = conn.execute(sql, params).fetchall()
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            note_tags = [str(t) for t in json.loads(row["tags_json"])]
+            if required_tags:
+                note_tags_lower = {t.lower() for t in note_tags}
+                if not required_tags.issubset(note_tags_lower):
+                    continue
+            results.append(
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "type": row["type"],
+                    "status": row["status"],
+                    "tags": note_tags,
+                    "updated_at": row["updated_at"],
+                    "snippet": _build_snippet(row["body"], [], snippet_chars),
                 }
             )
             if len(results) >= effective_limit:

@@ -50,11 +50,12 @@ vault-memory-mcp --vault /path/to/your-vault mcp-serve
 
 ## MCP Tools
 
-All five tools return structured JSON payloads and surface domain/validation errors cleanly as `{"error": {"code": ..., "message": ..., "details": ...}}` without leaking stack traces or host filesystem paths.
+All six tools return structured JSON payloads and surface domain/validation errors cleanly as `{"error": {"code": ..., "message": ..., "details": ...}}` without leaking stack traces or host filesystem paths.
 
 | Tool | Purpose | Key Parameters |
 | --- | --- | --- |
-| `memory_search` | Ranked BM25 search with progressive-disclosure snippets | `query`, `note_type`, `tags`, `status="active"`, `limit=5`, `snippet_chars=240` |
+| `memory_search` | Ranked BM25 search with progressive-disclosure snippets (English + Spanish stopwords) | `query`, `note_type`, `tags`, `status="active"`, `limit=5`, `snippet_chars=240` |
+| `memory_list` | List notes ordered by `updated_at` descending with optional filters | `note_type`, `tags`, `status="active"`, `limit=10`, `snippet_chars=240` |
 | `memory_read` | Read note content, SHA-256, and wikilink graph neighbors | `note_id`, `include_links=True`, `max_chars=4000` |
 | `memory_upsert` | Atomic create/update with duplicate guard and CAS SHA-256 | `note_id`, `title`, `note_type`, `content`, `tags`, `aliases`, `links`, `expected_sha256`, `force_new=False` |
 | `memory_archive` | Mark a superseded note `archived` while preserving the file | `note_id`, `reason`, `expected_sha256` |

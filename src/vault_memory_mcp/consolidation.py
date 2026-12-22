@@ -120,6 +120,29 @@ class MemoryStore:
             "total_indexed": self.index.total_indexed(),
         }
 
+    def list_recent(
+        self,
+        *,
+        note_type: str | None = None,
+        tags: list[str] | None = None,
+        status: str = "active",
+        limit: int = 10,
+        snippet_chars: int = 240,
+    ) -> dict[str, Any]:
+        """List indexed notes ordered by updated_at descending plus total indexed count."""
+        self.index.sync()
+        results = self.index.list_recent(
+            note_type=note_type,
+            tags=tags,
+            status=status,
+            limit=limit,
+            snippet_chars=snippet_chars,
+        )
+        return {
+            "results": results,
+            "total_indexed": self.index.total_indexed(),
+        }
+
     def read(
         self,
         note_id: str,

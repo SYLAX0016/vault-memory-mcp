@@ -90,6 +90,8 @@ def test_sanitize_fts_query_rules() -> None:
     # Stopwords stripped only when >=1 non-stopword remains
     assert sanitize_fts_query("the database AND lock") == '"database" OR "lock"'
     assert sanitize_fts_query("AND OR NOT") == '"AND" OR "OR" OR "NOT"'
+    assert sanitize_fts_query("la base de datos para el vault") == '"base" OR "datos" OR "vault"'
+    assert sanitize_fts_query("de la el") == '"de" OR "la" OR "el"'
 
 
 def test_weighted_bm25_and_tie_breakers(tmp_path: Path) -> None:
@@ -295,4 +297,76 @@ def test_filters_snippets_and_backlinks(tmp_path: Path) -> None:
 
         with pytest.raises(VaultMemoryError) as exc_info:
             idx.search("target_token_here", status="invalid")
+        assert exc_info.value.code == ERR_INVALID_INPUT
+
+
+def test_list_recent_ordering_and_filters(tmp_path: Path) -> None:
+    _write_note(
+        tmp_path,
+        note_id="log-older",
+        note_type="log",
+        title="Older Log",
+        tags=["Backend", "SQLite"],
+        body="First entry in chronological order.",
+        updated_at="2026-12-01T10:00:00Z",
+    )
+    _write_note(
+        tmp_path,
+        note_id="log-newer",
+        note_type="log",
+        title="Newer Log",
+        tags=["backend"],
+        body="Most recent active log entry " + ("with extra context " * 20),
+        updated_at="2026-12-22T05:30:00Z",
+    )
+    _write_note(
+        tmp_path,
+        note_id="pref-style",
+        note_type="preference",
+        title="Coding Style",
+        tags=["style"],
+        body="Keep notes atomic.",
+        updated_at="2026-12-20T12:00:00Z",
+    )
+    _write_note(
+        tmp_path,
+        note_id="dec-archived",
+        note_type="decision",
+        title="Archived Decision",
+        status="archived",
+        archived_at="2026-12-22T06:00:00Z",
+        archive_reason="Replaced",
+        body="Old guidance.",
+        updated_at="2026-12-22T06:00:00Z",
+    )
+
+    with VaultIndex(tmp_path) as idx:
+        idx.sync()
+
+        recent = idx.list_recent(limit=2, snippet_chars=60)
+        assert [r["id"] for r in recent] == ["log-newer", "pref-style"]
+        assert len(recent[0]["snippet"]) <= 60
+        assert recent[0]["status"] == "active"
+        assert recent[0]["tags"] == ["backend"]
+
+        by_type = idx.list_recent(note_type="log")
+        assert [r["id"] for r in by_type] == ["log-newer", "log-older"]
+
+        by_tags = idx.list_recent(tags=["sqlite"])
+        assert [r["id"] for r in by_tags] == ["log-older"]
+
+        archived = idx.list_recent(status="archived")
+        assert [r["id"] for r in archived] == ["dec-archived"]
+        assert archived[0]["status"] == "archived"
+
+        all_notes = idx.list_recent(status="all", limit=10)
+        assert [r["id"] for r in all_notes] == [
+            "dec-archived",
+            "log-newer",
+            "pref-style",
+            "log-older",
+        ]
+
+        with pytest.raises(VaultMemoryError) as exc_info:
+            idx.list_recent(status="invalid")
         assert exc_info.value.code == ERR_INVALID_INPUT

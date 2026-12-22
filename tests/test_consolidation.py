@@ -574,3 +574,220 @@ def test_cli_search_list_stats_report_skipped_errors_with_relative_paths(
         assert str(tmp_path) not in raw_out
         assert tmp_path.as_posix() not in raw_out
         assert repr(str(tmp_path))[1:-1] not in raw_out
+
+
+def test_subfolder_read_upsert_archive_preserves_path_and_new_notes_stay_at_root(
+    tmp_path: Path,
+) -> None:
+    sub_note = tmp_path / "projects" / "platform" / "2026" / "custom-name.md"
+    sub_note.parent.mkdir(parents=True, exist_ok=True)
+    sub_note.write_text(
+        "---\n"
+        "id: proj-nested\n"
+        "type: project\n"
+        "title: Nested Platform Service\n"
+        "status: active\n"
+        "tags: [platform]\n"
+        "aliases: [nested-svc]\n"
+        "updated_at: '2026-12-10T10:00:00Z'\n"
+        "---\n\n"
+        "Initial nested body.\n",
+        encoding="utf-8",
+    )
+
+    with MemoryStore(tmp_path) as store:
+        # Read finds note in subfolder by id
+        read_res = store.read("proj-nested")
+        assert read_res["id"] == "proj-nested"
+        assert "Initial nested body." in read_res["content"]
+
+        # Upsert updates in place and keeps the exact subfolder path
+        updated = store.upsert(
+            note_id="proj-nested",
+            title="Nested Platform Service",
+            note_type="project",
+            content="Updated nested body.",
+            expected_sha256=read_res["sha256"],
+        )
+        assert updated["action"] == "updated"
+        assert updated["path"] == "projects/platform/2026/custom-name.md"
+        assert not (tmp_path / "projects" / "proj-nested.md").exists()
+
+        # Brand new note is still created at the root of its typed folder
+        created = store.upsert(
+            note_id="proj-root-new",
+            title="Root Level Service",
+            note_type="project",
+            content="Created at projects root.",
+        )
+        assert created["action"] == "created"
+        assert created["path"] == "projects/proj-root-new.md"
+        assert (tmp_path / "projects" / "proj-root-new.md").is_file()
+
+        # Archive locates note in subfolder and preserves its file path
+        archived = store.archive(
+            "proj-nested",
+            "Completed migration",
+            expected_sha256=updated["sha256"],
+        )
+        assert archived["status"] == "archived"
+        assert sub_note.is_file()
+        assert "status: archived" in sub_note.read_text(encoding="utf-8")
+        assert not (tmp_path / "projects" / "proj-nested.md").exists()
+
+
+def test_cannot_create_existing_subfolder_id_even_with_force_new(tmp_path: Path) -> None:
+    sub_active = tmp_path / "decisions" / "team-a" / "dec-existing-sub.md"
+    sub_active.parent.mkdir(parents=True, exist_ok=True)
+    sub_active.write_text(
+        "---\n"
+        "id: dec-existing-sub\n"
+        "type: decision\n"
+        "title: Existing Subfolder Decision\n"
+        "status: active\n"
+        "tags: [sub]\n"
+        "aliases: []\n"
+        "updated_at: '2026-12-10T10:00:00Z'\n"
+        "---\n\n"
+        "Lives in subfolder.\n",
+        encoding="utf-8",
+    )
+    sub_archived = tmp_path / "decisions" / "archive" / "dec-arch-sub.md"
+    sub_archived.parent.mkdir(parents=True, exist_ok=True)
+    sub_archived.write_text(
+        "---\n"
+        "id: dec-arch-sub\n"
+        "type: decision\n"
+        "title: Archived Subfolder Decision\n"
+        "status: archived\n"
+        "tags: []\n"
+        "aliases: []\n"
+        "updated_at: '2026-12-09T10:00:00Z'\n"
+        "archived_at: '2026-12-10T10:00:00Z'\n"
+        "archive_reason: Superseded\n"
+        "---\n\n"
+        "Archived in subfolder.\n",
+        encoding="utf-8",
+    )
+
+    with MemoryStore(tmp_path) as store:
+        # Active subfolder id with force_new=True updates in place rather than creating at root
+        res = store.upsert(
+            note_id="dec-existing-sub",
+            title="Existing Subfolder Decision",
+            note_type="decision",
+            content="Updated in subfolder.",
+            force_new=True,
+        )
+        assert res["action"] == "updated"
+        assert res["path"] == "decisions/team-a/dec-existing-sub.md"
+        assert not (tmp_path / "decisions" / "dec-existing-sub.md").exists()
+
+        # Different note_type with force_new=True must fail without creating at logs/ root
+        with pytest.raises(VaultMemoryError) as exc_type:
+            store.upsert(
+                note_id="dec-existing-sub",
+                title="Wrong Type Attempt",
+                note_type="log",
+                content="Should not create.",
+                force_new=True,
+            )
+        assert exc_type.value.code == ERR_INVALID_INPUT
+        assert not (tmp_path / "logs" / "dec-existing-sub.md").exists()
+
+        # Archived subfolder id with force_new=True must fail without creating at root
+        with pytest.raises(VaultMemoryError) as exc_arch:
+            store.upsert(
+                note_id="dec-arch-sub",
+                title="Archived Collision Attempt",
+                note_type="decision",
+                content="Should not create.",
+                force_new=True,
+            )
+        assert exc_arch.value.code == ERR_CONFLICT
+        assert not (tmp_path / "decisions" / "dec-arch-sub.md").exists()
+
+
+def test_duplicate_ids_reported_in_skipped_errors_and_block_writes_to_all(
+    tmp_path: Path,
+) -> None:
+    root_copy = tmp_path / "decisions" / "dec-collision.md"
+    sub_copy = tmp_path / "decisions" / "nested" / "dec-collision-copy.md"
+    root_copy.parent.mkdir(parents=True, exist_ok=True)
+    sub_copy.parent.mkdir(parents=True, exist_ok=True)
+
+    root_text = (
+        "---\n"
+        "id: dec-collision\n"
+        "type: decision\n"
+        "title: Root Copy\n"
+        "status: active\n"
+        "tags: [dup]\n"
+        "aliases: []\n"
+        "updated_at: '2026-12-10T10:00:00Z'\n"
+        "---\n\n"
+        "Root body must stay untouched.\n"
+    )
+    sub_text = (
+        "---\n"
+        "id: dec-collision\n"
+        "type: decision\n"
+        "title: Subfolder Copy\n"
+        "status: active\n"
+        "tags: [dup]\n"
+        "aliases: []\n"
+        "updated_at: '2026-12-11T10:00:00Z'\n"
+        "---\n\n"
+        "Subfolder body must stay untouched.\n"
+    )
+    root_copy.write_text(root_text, encoding="utf-8")
+    sub_copy.write_text(sub_text, encoding="utf-8")
+
+    with MemoryStore(tmp_path) as store:
+        for payload in (
+            store.search("Copy"),
+            store.list_recent(),
+            store.stats(),
+        ):
+            assert len(payload["skipped_errors"]) == 1
+            err = payload["skipped_errors"][0]
+            assert err["path"] == "decisions/nested/dec-collision-copy.md"
+            assert "decisions/dec-collision.md" in err["error"]
+            assert str(tmp_path) not in err["error"]
+
+        # upsert (with or without force_new) must fail and leave both files untouched
+        for force_new in (False, True):
+            with pytest.raises(VaultMemoryError) as exc_up:
+                store.upsert(
+                    note_id="dec-collision",
+                    title="Overwrite Attempt",
+                    note_type="decision",
+                    content="Must not write.",
+                    force_new=force_new,
+                )
+            assert exc_up.value.code == ERR_CONFLICT
+            assert exc_up.value.details["paths"] == [
+                "decisions/dec-collision.md",
+                "decisions/nested/dec-collision-copy.md",
+            ]
+            assert root_copy.read_text(encoding="utf-8") == root_text
+            assert sub_copy.read_text(encoding="utf-8") == sub_text
+
+        # archive must also fail and leave both files untouched
+        with pytest.raises(VaultMemoryError) as exc_arch:
+            store.archive("dec-collision", "Should not archive ambiguous id")
+        assert exc_arch.value.code == ERR_CONFLICT
+        assert root_copy.read_text(encoding="utf-8") == root_text
+        assert sub_copy.read_text(encoding="utf-8") == sub_text
+
+        # Removing the duplicate unblocks updates on the remaining file
+        root_copy.unlink()
+        recovered = store.upsert(
+            note_id="dec-collision",
+            title="Subfolder Copy",
+            note_type="decision",
+            content="Updated safely after duplicate removal.",
+        )
+        assert recovered["action"] == "updated"
+        assert recovered["path"] == "decisions/nested/dec-collision-copy.md"
+        assert not root_copy.exists()

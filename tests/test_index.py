@@ -567,3 +567,79 @@ def test_sync_sanitizes_absolute_paths_from_oserror_messages(
         assert str(tmp_path) not in err_entry["error"]
         assert tmp_path.as_posix() not in err_entry["error"]
         assert repr(str(tmp_path))[1:-1] not in err_entry["error"]
+
+
+def test_sync_indexes_subfolders_and_ignores_hidden_dirs(tmp_path: Path) -> None:
+    sub_note = tmp_path / "decisions" / "2026" / "architecture" / "dec-sub.md"
+    sub_note.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        sub_note,
+        serialize_note(
+            note_id="dec-sub",
+            note_type="decision",
+            title="Nested Architecture Decision",
+            status="active",
+            tags=["arch"],
+            aliases=[],
+            updated_at="2026-12-10T10:00:00Z",
+            body="Unique subfolder_arch_token inside nested folder.",
+        ),
+    )
+    hidden_note = tmp_path / "decisions" / ".hidden" / "dec-hidden.md"
+    hidden_note.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        hidden_note,
+        serialize_note(
+            note_id="dec-hidden",
+            note_type="decision",
+            title="Hidden Folder Decision",
+            status="active",
+            tags=[],
+            aliases=[],
+            updated_at="2026-12-10T10:00:00Z",
+            body="Unique hidden_dir_token must not be indexed.",
+        ),
+    )
+
+    with VaultIndex(tmp_path) as idx:
+        s1 = idx.sync()
+        assert s1 == {"indexed": 1, "skipped": 0, "removed": 0, "total": 1}
+        assert [h["id"] for h in idx.search("subfolder_arch_token")] == ["dec-sub"]
+        assert idx.get_note_meta("dec-sub")["path"] == "decisions/2026/architecture/dec-sub.md"
+        assert idx.search("hidden_dir_token", status="all") == []
+
+        # Clean subsequent sync skips without touching index
+        s2 = idx.sync()
+        assert s2 == {"indexed": 0, "skipped": 1, "removed": 0, "total": 1}
+
+
+def test_sync_reports_duplicate_ids_across_subfolders(tmp_path: Path) -> None:
+    p1 = tmp_path / "decisions" / "alpha" / "first.md"
+    p2 = tmp_path / "decisions" / "beta" / "second.md"
+    for path, title in ((p1, "First Copy"), (p2, "Second Copy")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            path,
+            serialize_note(
+                note_id="dec-dup-sub",
+                note_type="decision",
+                title=title,
+                status="active",
+                tags=[],
+                aliases=[],
+                updated_at="2026-12-11T10:00:00Z",
+                body=f"Body for {title}.",
+            ),
+        )
+
+    with VaultIndex(tmp_path) as idx:
+        summary = idx.sync()
+        assert "skipped_errors" in summary
+        assert len(summary["skipped_errors"]) == 1
+        err = summary["skipped_errors"][0]
+        assert err["path"] == "decisions/beta/second.md"
+        assert "decisions/alpha/first.md" in err["error"]
+        assert str(tmp_path) not in err["error"]
+        assert idx.last_sync_duplicate_ids == {
+            "dec-dup-sub": ["decisions/alpha/first.md", "decisions/beta/second.md"]
+        }

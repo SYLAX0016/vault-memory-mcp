@@ -162,6 +162,7 @@ def create_mcp_server(
         links: list[str] | None = None,
         expected_sha256: str | None = None,
         force_new: bool = False,
+        reactivate: bool = False,
     ) -> dict[str, Any]:
         """Create or update a Markdown note atomically with duplicate detection and CAS check."""
         return _execute_store_op(
@@ -178,6 +179,7 @@ def create_mcp_server(
                 links=links,
                 expected_sha256=expected_sha256,
                 force_new=force_new,
+                reactivate=reactivate,
             ),
         )
 

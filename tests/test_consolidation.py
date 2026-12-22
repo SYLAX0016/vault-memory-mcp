@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -247,3 +248,194 @@ def test_cli_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
     assert cli.main(["--vault", str(tmp_path), "read", "missing-id"]) == 1
     err_out = json.loads(capsys.readouterr().err)
     assert err_out["error"]["code"] == ERR_NOT_FOUND
+
+
+def test_concurrent_cas_updates_prevent_lost_writes(tmp_path: Path) -> None:
+    with MemoryStore(tmp_path) as store:
+        created = store.upsert(
+            note_id="dec-race",
+            title="Concurrency test",
+            note_type="decision",
+            content="v0",
+            tags=["concurrency"],
+        )
+        current_sha = created["sha256"]
+
+    def attempt_update(worker_id: int, expected_sha: str) -> str:
+        with MemoryStore(tmp_path) as worker_store:
+            try:
+                res = worker_store.upsert(
+                    note_id="dec-race",
+                    title="Concurrency test",
+                    note_type="decision",
+                    content=f"update-by-{worker_id}",
+                    expected_sha256=expected_sha,
+                )
+                return f"ok:{res['sha256']}"
+            except VaultMemoryError as exc:
+                assert exc.code == ERR_CONFLICT
+                return "conflict"
+
+    for round_idx in range(10):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(attempt_update, round_idx * 2, current_sha)
+            f2 = pool.submit(attempt_update, round_idx * 2 + 1, current_sha)
+            outcomes = [f1.result(), f2.result()]
+
+        oks = [o for o in outcomes if o.startswith("ok:")]
+        conflicts = [o for o in outcomes if o == "conflict"]
+        assert len(oks) == 1, f"Round {round_idx}: expected 1 ok, got {outcomes}"
+        assert len(conflicts) == 1, f"Round {round_idx}: expected 1 conflict, got {outcomes}"
+        current_sha = oks[0].split(":", 1)[1]
+
+
+def test_upsert_and_archive_preserve_tags_aliases_and_custom_frontmatter(tmp_path: Path) -> None:
+    note_path = tmp_path / "decisions" / "dec-custom-fm.md"
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    note_path.write_text(
+        "---\n"
+        "id: dec-custom-fm\n"
+        "type: decision\n"
+        "title: Custom Frontmatter\n"
+        "status: active\n"
+        "tags:\n"
+        "- alpha\n"
+        "- beta\n"
+        "aliases:\n"
+        "- custom-alias\n"
+        "updated_at: '2026-12-01T10:00:00Z'\n"
+        "cssclasses:\n"
+        "- wide-note\n"
+        "author: giselle\n"
+        "---\n\n"
+        "Original body.\n",
+        encoding="utf-8",
+    )
+
+    with MemoryStore(tmp_path) as store:
+        # Passing tags=None and aliases=None preserves existing values and custom frontmatter
+        updated = store.upsert(
+            note_id="dec-custom-fm",
+            title="Custom Frontmatter",
+            note_type="decision",
+            content="Updated body.",
+        )
+        assert updated["action"] == "updated"
+        read_back = store.read("dec-custom-fm")
+        assert read_back["metadata"]["tags"] == ["alpha", "beta"]
+        assert read_back["metadata"]["aliases"] == ["custom-alias"]
+        raw = note_path.read_text(encoding="utf-8")
+        assert "author: giselle" in raw
+        assert "wide-note" in raw
+
+        # Passing empty lists explicitly clears tags/aliases while keeping custom frontmatter
+        cleared = store.upsert(
+            note_id="dec-custom-fm",
+            title="Custom Frontmatter",
+            note_type="decision",
+            content="Cleared metadata body.",
+            tags=[],
+            aliases=[],
+            expected_sha256=updated["sha256"],
+        )
+        read_cleared = store.read("dec-custom-fm")
+        assert read_cleared["metadata"]["tags"] == []
+        assert read_cleared["metadata"]["aliases"] == []
+        raw_cleared = note_path.read_text(encoding="utf-8")
+        assert "author: giselle" in raw_cleared
+        assert "wide-note" in raw_cleared
+
+        # Archiving also preserves custom frontmatter
+        store.archive("dec-custom-fm", "Done", expected_sha256=cleared["sha256"])
+        raw_archived = note_path.read_text(encoding="utf-8")
+        assert "author: giselle" in raw_archived
+        assert "wide-note" in raw_archived
+
+
+def test_read_update_archive_when_id_differs_from_filename(tmp_path: Path) -> None:
+    custom_path = tmp_path / "decisions" / "human-readable-name.md"
+    custom_path.parent.mkdir(parents=True, exist_ok=True)
+    custom_path.write_text(
+        "---\n"
+        "id: dec-mismatched\n"
+        "type: decision\n"
+        "title: Mismatched Filename Note\n"
+        "status: active\n"
+        "tags: [obsidian]\n"
+        "aliases: []\n"
+        "updated_at: '2026-12-01T10:00:00Z'\n"
+        "---\n\n"
+        "Stored under a human-readable filename.\n",
+        encoding="utf-8",
+    )
+
+    with MemoryStore(tmp_path) as store:
+        found = store.search("human-readable filename")
+        assert [hit["id"] for hit in found["results"]] == ["dec-mismatched"]
+
+        read_res = store.read("dec-mismatched")
+        assert read_res["id"] == "dec-mismatched"
+
+        updated = store.upsert(
+            note_id="dec-mismatched",
+            title="Mismatched Filename Note",
+            note_type="decision",
+            content="Updated in place.",
+            expected_sha256=read_res["sha256"],
+        )
+        assert updated["action"] == "updated"
+        assert updated["path"] == "decisions/human-readable-name.md"
+        assert not (tmp_path / "decisions" / "dec-mismatched.md").exists()
+
+        archived = store.archive(
+            "dec-mismatched",
+            "Retired",
+            expected_sha256=updated["sha256"],
+        )
+        assert archived["status"] == "archived"
+
+
+def test_updating_archived_note_requires_reactivate(tmp_path: Path) -> None:
+    with MemoryStore(tmp_path) as store:
+        created = store.upsert(
+            note_id="dec-arch-guard",
+            title="Archived Guard Decision",
+            note_type="decision",
+            content="Initial content.",
+            tags=["lifecycle"],
+        )
+        archived = store.archive(
+            "dec-arch-guard",
+            "Temporarily superseded",
+            expected_sha256=created["sha256"],
+        )
+
+        # Updating without reactivate=True is rejected with ERR_CONFLICT
+        with pytest.raises(VaultMemoryError) as exc_info:
+            store.upsert(
+                note_id="dec-arch-guard",
+                title="Archived Guard Decision",
+                note_type="decision",
+                content="Should fail.",
+                expected_sha256=archived["sha256"],
+            )
+        assert exc_info.value.code == ERR_CONFLICT
+
+        # Updating with reactivate=True restores active status and search visibility
+        reactivated = store.upsert(
+            note_id="dec-arch-guard",
+            title="Archived Guard Decision",
+            note_type="decision",
+            content="Reactivated content.",
+            expected_sha256=archived["sha256"],
+            reactivate=True,
+        )
+        assert reactivated["action"] == "updated"
+        read_res = store.read("dec-arch-guard")
+        assert read_res["metadata"]["status"] == "active"
+        assert "archived_at" not in read_res["metadata"]
+        assert "archive_reason" not in read_res["metadata"]
+        assert read_res["metadata"]["tags"] == ["lifecycle"]
+        assert [h["id"] for h in store.search("Reactivated content")["results"]] == [
+            "dec-arch-guard"
+        ]

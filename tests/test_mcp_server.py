@@ -84,6 +84,7 @@ def test_tool_registration_and_schemas(tmp_path: Path) -> None:
         "links",
         "expected_sha256",
         "force_new",
+        "reactivate",
     }
     assert set(by_name["memory_upsert"].input_schema["required"]) == {
         "note_id",

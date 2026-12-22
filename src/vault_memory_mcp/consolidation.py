@@ -16,10 +16,12 @@ from vault_memory_mcp.index import VaultIndex, extract_query_tokens
 from vault_memory_mcp.vault import (
     append_related_links,
     atomic_write_text,
+    compute_file_sha256,
     ensure_vault_dirs,
     find_note_path,
     load_note_file,
     normalize_str_list,
+    note_lock,
     resolve_note_path,
     serialize_note,
     utc_now_iso,
@@ -143,6 +145,20 @@ class MemoryStore:
             "total_indexed": self.index.total_indexed(),
         }
 
+    def _resolve_existing_note_path(self, safe_id: str) -> Path | None:
+        """Locate an existing note by filename first, falling back to the SQLite index."""
+        direct = find_note_path(self.vault_root, safe_id)
+        if direct is not None:
+            return direct
+        self.index.sync()
+        meta = self.index.get_note_meta(safe_id)
+        if meta is None:
+            return None
+        candidate = (self.vault_root / meta["path"]).resolve()
+        if candidate.is_relative_to(self.vault_root) and candidate.is_file():
+            return candidate
+        return None
+
     def read(
         self,
         note_id: str,
@@ -152,7 +168,7 @@ class MemoryStore:
     ) -> dict[str, Any]:
         """Read a note by id, optionally including outgoing wikilinks and backlinks."""
         safe_id = validate_note_id(note_id)
-        note_path = find_note_path(self.vault_root, safe_id)
+        note_path = self._resolve_existing_note_path(safe_id)
         if note_path is None:
             raise VaultMemoryError(
                 ERR_NOT_FOUND,
@@ -198,8 +214,9 @@ class MemoryStore:
         links: list[str] | None = None,
         expected_sha256: str | None = None,
         force_new: bool = False,
+        reactivate: bool = False,
     ) -> dict[str, Any]:
-        """Create or update a note atomically with duplicate detection and CAS sha256 check."""
+        """Create or update a note atomically with locking, duplicate guard, and CAS sha256."""
         safe_id = validate_note_id(note_id)
         validate_note_type(note_type)
         if not isinstance(title, str) or not title.strip():
@@ -215,84 +232,125 @@ class MemoryStore:
                 {"note_id": safe_id},
             )
 
-        clean_tags = normalize_str_list(tags)
-        clean_aliases = normalize_str_list(aliases)
+        requested_tags = normalize_str_list(tags) if tags is not None else None
+        requested_aliases = normalize_str_list(aliases) if aliases is not None else None
         clean_links = normalize_str_list(links)
 
-        existing_path = find_note_path(self.vault_root, safe_id)
-        if existing_path is not None:
-            existing = load_note_file(self.vault_root, existing_path)
-            if existing.note_type != note_type:
-                raise VaultMemoryError(
-                    ERR_INVALID_INPUT,
-                    (
-                        f"Existing note {safe_id!r} has type {existing.note_type!r}; "
-                        f"cannot change type to {note_type!r}."
-                    ),
-                    {
-                        "note_id": safe_id,
-                        "existing_type": existing.note_type,
-                        "requested_type": note_type,
-                    },
-                )
-            if expected_sha256 is not None and existing.sha256 != expected_sha256:
-                raise VaultMemoryError(
-                    ERR_CONFLICT,
-                    f"SHA-256 mismatch when updating note {safe_id!r}.",
-                    {
-                        "note_id": safe_id,
-                        "expected_sha256": expected_sha256,
-                        "current_sha256": existing.sha256,
-                    },
-                )
-            target_path = existing_path
-            action = "updated"
-            status = existing.status
-            archived_at = existing.archived_at
-            archive_reason = existing.archive_reason
-        else:
-            if expected_sha256 is not None:
-                raise VaultMemoryError(
-                    ERR_CONFLICT,
-                    f"Cannot update non-existent note {safe_id!r} with expected_sha256.",
-                    {
-                        "note_id": safe_id,
-                        "expected_sha256": expected_sha256,
-                        "current_sha256": None,
-                    },
-                )
+        with note_lock(self.vault_root, safe_id):
+            existing_path = self._resolve_existing_note_path(safe_id)
+            if existing_path is not None:
+                existing = load_note_file(self.vault_root, existing_path)
+                if existing.note_type != note_type:
+                    raise VaultMemoryError(
+                        ERR_INVALID_INPUT,
+                        (
+                            f"Existing note {safe_id!r} has type {existing.note_type!r}; "
+                            f"cannot change type to {note_type!r}."
+                        ),
+                        {
+                            "note_id": safe_id,
+                            "existing_type": existing.note_type,
+                            "requested_type": note_type,
+                        },
+                    )
+                if expected_sha256 is not None and existing.sha256 != expected_sha256:
+                    raise VaultMemoryError(
+                        ERR_CONFLICT,
+                        f"SHA-256 mismatch when updating note {safe_id!r}.",
+                        {
+                            "note_id": safe_id,
+                            "expected_sha256": expected_sha256,
+                            "current_sha256": existing.sha256,
+                        },
+                    )
+                if existing.status == "archived" and not reactivate:
+                    raise VaultMemoryError(
+                        ERR_CONFLICT,
+                        (
+                            f"Note {safe_id!r} is archived. Pass reactivate=True to reactivate "
+                            "and update it."
+                        ),
+                        {
+                            "note_id": safe_id,
+                            "status": existing.status,
+                            "archived_at": existing.archived_at,
+                        },
+                    )
+                target_path = existing_path
+                action = "updated"
+                if existing.status == "archived" and reactivate:
+                    status = "active"
+                    archived_at = None
+                    archive_reason = None
+                else:
+                    status = existing.status
+                    archived_at = existing.archived_at
+                    archive_reason = existing.archive_reason
+                clean_tags = existing.tags if requested_tags is None else requested_tags
+                clean_aliases = existing.aliases if requested_aliases is None else requested_aliases
+                extra_frontmatter = existing.extra_frontmatter
+                pre_write_sha = existing.sha256
+            else:
+                if expected_sha256 is not None:
+                    raise VaultMemoryError(
+                        ERR_CONFLICT,
+                        f"Cannot update non-existent note {safe_id!r} with expected_sha256.",
+                        {
+                            "note_id": safe_id,
+                            "expected_sha256": expected_sha256,
+                            "current_sha256": None,
+                        },
+                    )
 
-            if not force_new:
-                self._check_duplicates(
-                    title=title.strip(),
-                    tags=clean_tags,
-                    aliases=clean_aliases,
-                )
+                clean_tags = requested_tags if requested_tags is not None else []
+                clean_aliases = requested_aliases if requested_aliases is not None else []
+                extra_frontmatter = {}
+                pre_write_sha = None
 
-            ensure_vault_dirs(self.vault_root)
-            target_path = resolve_note_path(self.vault_root, note_type, safe_id)
-            action = "created"
-            status = "active"
-            archived_at = None
-            archive_reason = None
+                if not force_new:
+                    self._check_duplicates(
+                        title=title.strip(),
+                        tags=clean_tags,
+                        aliases=clean_aliases,
+                    )
 
-        body_with_links = append_related_links(content, clean_links)
-        updated_at = utc_now_iso()
-        markdown_text = serialize_note(
-            note_id=safe_id,
-            note_type=note_type,
-            title=title.strip(),
-            status=status,
-            tags=clean_tags,
-            aliases=clean_aliases,
-            updated_at=updated_at,
-            body=body_with_links,
-            archived_at=archived_at,
-            archive_reason=archive_reason,
-        )
-        new_sha256 = atomic_write_text(target_path, markdown_text)
-        record = load_note_file(self.vault_root, target_path)
-        self.index.upsert_record(record)
+                ensure_vault_dirs(self.vault_root)
+                target_path = resolve_note_path(self.vault_root, note_type, safe_id)
+                action = "created"
+                status = "active"
+                archived_at = None
+                archive_reason = None
+
+            body_with_links = append_related_links(content, clean_links)
+            updated_at = utc_now_iso()
+            markdown_text = serialize_note(
+                note_id=safe_id,
+                note_type=note_type,
+                title=title.strip(),
+                status=status,
+                tags=clean_tags,
+                aliases=clean_aliases,
+                updated_at=updated_at,
+                body=body_with_links,
+                archived_at=archived_at,
+                archive_reason=archive_reason,
+                extra_frontmatter=extra_frontmatter,
+            )
+            if pre_write_sha is not None and target_path.is_file():
+                current_disk_sha = compute_file_sha256(target_path)
+                if current_disk_sha != pre_write_sha:
+                    raise VaultMemoryError(
+                        ERR_CONFLICT,
+                        f"Note {safe_id!r} was modified concurrently on disk.",
+                        {
+                            "note_id": safe_id,
+                            "expected_sha256": expected_sha256 or pre_write_sha,
+                            "current_sha256": current_disk_sha,
+                        },
+                    )
+            new_sha256 = atomic_write_text(target_path, markdown_text)
+            record = load_note_file(self.vault_root, target_path)
+            self.index.upsert_record(record)
 
         return {
             "action": action,
@@ -369,42 +427,55 @@ class MemoryStore:
                 {"note_id": safe_id},
             )
 
-        note_path = find_note_path(self.vault_root, safe_id)
-        if note_path is None:
-            raise VaultMemoryError(
-                ERR_NOT_FOUND,
-                f"Note {safe_id!r} was not found.",
-                {"note_id": safe_id},
-            )
+        with note_lock(self.vault_root, safe_id):
+            note_path = self._resolve_existing_note_path(safe_id)
+            if note_path is None:
+                raise VaultMemoryError(
+                    ERR_NOT_FOUND,
+                    f"Note {safe_id!r} was not found.",
+                    {"note_id": safe_id},
+                )
 
-        existing = load_note_file(self.vault_root, note_path)
-        if expected_sha256 is not None and existing.sha256 != expected_sha256:
-            raise VaultMemoryError(
-                ERR_CONFLICT,
-                f"SHA-256 mismatch when archiving note {safe_id!r}.",
-                {
-                    "note_id": safe_id,
-                    "expected_sha256": expected_sha256,
-                    "current_sha256": existing.sha256,
-                },
-            )
+            existing = load_note_file(self.vault_root, note_path)
+            if expected_sha256 is not None and existing.sha256 != expected_sha256:
+                raise VaultMemoryError(
+                    ERR_CONFLICT,
+                    f"SHA-256 mismatch when archiving note {safe_id!r}.",
+                    {
+                        "note_id": safe_id,
+                        "expected_sha256": expected_sha256,
+                        "current_sha256": existing.sha256,
+                    },
+                )
 
-        archived_at = utc_now_iso()
-        markdown_text = serialize_note(
-            note_id=existing.id,
-            note_type=existing.note_type,
-            title=existing.title,
-            status="archived",
-            tags=existing.tags,
-            aliases=existing.aliases,
-            updated_at=archived_at,
-            body=existing.body,
-            archived_at=archived_at,
-            archive_reason=reason.strip(),
-        )
-        new_sha256 = atomic_write_text(note_path, markdown_text)
-        record = load_note_file(self.vault_root, note_path)
-        self.index.upsert_record(record)
+            archived_at = utc_now_iso()
+            markdown_text = serialize_note(
+                note_id=existing.id,
+                note_type=existing.note_type,
+                title=existing.title,
+                status="archived",
+                tags=existing.tags,
+                aliases=existing.aliases,
+                updated_at=archived_at,
+                body=existing.body,
+                archived_at=archived_at,
+                archive_reason=reason.strip(),
+                extra_frontmatter=existing.extra_frontmatter,
+            )
+            current_disk_sha = compute_file_sha256(note_path)
+            if current_disk_sha != existing.sha256:
+                raise VaultMemoryError(
+                    ERR_CONFLICT,
+                    f"Note {safe_id!r} was modified concurrently on disk.",
+                    {
+                        "note_id": safe_id,
+                        "expected_sha256": expected_sha256 or existing.sha256,
+                        "current_sha256": current_disk_sha,
+                    },
+                )
+            new_sha256 = atomic_write_text(note_path, markdown_text)
+            record = load_note_file(self.vault_root, note_path)
+            self.index.upsert_record(record)
 
         return {
             "id": existing.id,

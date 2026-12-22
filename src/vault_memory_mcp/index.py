@@ -8,7 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Self
 
-from vault_memory_mcp.errors import ERR_INVALID_INPUT, VaultMemoryError
+from vault_memory_mcp.errors import ERR_CONFLICT, ERR_INVALID_INPUT, VaultMemoryError
 from vault_memory_mcp.vault import (
     NOTE_TYPE_FOLDERS,
     NoteRecord,
@@ -276,6 +276,7 @@ class VaultIndex:
             else (self.vault_root / DEFAULT_DB_FILENAME)
         )
         self._conn: sqlite3.Connection | None = None
+        self.last_sync_errors: list[dict[str, str]] = []
 
     def __enter__(self) -> Self:
         self._ensure_conn()
@@ -348,7 +349,42 @@ class VaultIndex:
             (timestamp,),
         )
 
-    def _upsert_record_in_tx(self, conn: sqlite3.Connection, record: NoteRecord) -> None:
+    def _upsert_record_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        record: NoteRecord,
+        *,
+        reject_duplicate_id_path: bool = False,
+    ) -> None:
+        # Remove any stale entry that previously occupied the same file path under a different id.
+        stale_by_path = conn.execute(
+            "SELECT id FROM notes_meta WHERE path = ? AND id != ?",
+            (record.rel_path, record.id),
+        ).fetchone()
+        if stale_by_path is not None:
+            old_id = stale_by_path["id"]
+            conn.execute("DELETE FROM notes_fts WHERE id = ?", (old_id,))
+            conn.execute("DELETE FROM notes_meta WHERE id = ?", (old_id,))
+
+        if reject_duplicate_id_path:
+            conflict_by_id = conn.execute(
+                "SELECT path FROM notes_meta WHERE id = ? AND path != ?",
+                (record.id, record.rel_path),
+            ).fetchone()
+            if conflict_by_id is not None:
+                raise VaultMemoryError(
+                    ERR_CONFLICT,
+                    (
+                        f"Duplicate note id {record.id!r} in {record.rel_path}; "
+                        f"already indexed at {conflict_by_id['path']}."
+                    ),
+                    {
+                        "note_id": record.id,
+                        "path": record.rel_path,
+                        "existing_path": conflict_by_id["path"],
+                    },
+                )
+
         conn.execute(
             """
             INSERT INTO notes_meta(
@@ -403,7 +439,7 @@ class VaultIndex:
             self._upsert_record_in_tx(conn, record)
             self._set_last_sync(conn, utc_now_iso())
 
-    def sync(self) -> dict[str, int]:
+    def sync(self) -> dict[str, Any]:
         """Incrementally synchronize the index with Markdown notes in the four vault folders."""
         conn = self._ensure_conn()
         existing_rows = conn.execute(
@@ -419,6 +455,7 @@ class VaultIndex:
         removed_count = 0
         indexed_count = 0
         skipped_count = 0
+        skipped_errors: list[dict[str, str]] = []
 
         with conn:
             for rel_path, row in by_path.items():
@@ -428,41 +465,49 @@ class VaultIndex:
                     removed_count += 1
 
             for rel_path, file_path in disk_rel_paths.items():
-                stat_res = file_path.stat()
-                existing = by_path.get(rel_path)
-                if (
-                    existing is not None
-                    and existing["mtime_ns"] == stat_res.st_mtime_ns
-                    and existing["size_bytes"] == stat_res.st_size
-                ):
-                    skipped_count += 1
-                    continue
-
-                if existing is not None:
-                    # Only re-parse if raw bytes actually changed (handles metadata-only touch).
-                    from vault_memory_mcp.vault import compute_file_sha256
-
-                    current_sha = compute_file_sha256(file_path)
-                    if current_sha == existing["sha256"]:
-                        conn.execute(
-                            "UPDATE notes_meta SET mtime_ns = ?, size_bytes = ? WHERE id = ?",
-                            (stat_res.st_mtime_ns, stat_res.st_size, existing["id"]),
-                        )
+                try:
+                    stat_res = file_path.stat()
+                    existing = by_path.get(rel_path)
+                    if (
+                        existing is not None
+                        and existing["mtime_ns"] == stat_res.st_mtime_ns
+                        and existing["size_bytes"] == stat_res.st_size
+                    ):
                         skipped_count += 1
                         continue
 
-                record = load_note_file(self.vault_root, file_path)
-                self._upsert_record_in_tx(conn, record)
-                indexed_count += 1
+                    if existing is not None:
+                        # Only re-parse if raw bytes actually changed (handles metadata-only touch).
+                        from vault_memory_mcp.vault import compute_file_sha256
+
+                        current_sha = compute_file_sha256(file_path)
+                        if current_sha == existing["sha256"]:
+                            conn.execute(
+                                "UPDATE notes_meta SET mtime_ns = ?, size_bytes = ? WHERE id = ?",
+                                (stat_res.st_mtime_ns, stat_res.st_size, existing["id"]),
+                            )
+                            skipped_count += 1
+                            continue
+
+                    record = load_note_file(self.vault_root, file_path)
+                    self._upsert_record_in_tx(conn, record, reject_duplicate_id_path=True)
+                    indexed_count += 1
+                except (VaultMemoryError, UnicodeDecodeError, OSError) as exc:
+                    msg = exc.message if isinstance(exc, VaultMemoryError) else str(exc)
+                    skipped_errors.append({"path": rel_path, "error": msg})
 
             self._set_last_sync(conn, utc_now_iso())
 
-        return {
+        self.last_sync_errors = skipped_errors
+        summary: dict[str, Any] = {
             "indexed": indexed_count,
             "skipped": skipped_count,
             "removed": removed_count,
             "total": len(disk_rel_paths),
         }
+        if skipped_errors:
+            summary["skipped_errors"] = skipped_errors
+        return summary
 
     def total_indexed(self, *, status: str | None = None) -> int:
         """Return total number of indexed notes, optionally filtered by status."""

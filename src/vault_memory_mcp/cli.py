@@ -97,6 +97,7 @@ def _handle_upsert(args: argparse.Namespace) -> int:
             links=args.links,
             expected_sha256=args.expected_sha256,
             force_new=args.force_new,
+            reactivate=args.reactivate,
         )
         _print_json(result)
     return 0
@@ -259,6 +260,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Bypass duplicate guard when creating a new note.",
+    )
+    p_upsert.add_argument(
+        "--reactivate",
+        action="store_true",
+        default=False,
+        help="Reactivate an archived note when updating it.",
     )
     p_upsert.set_defaults(handler=_handle_upsert)
 

@@ -57,7 +57,7 @@ All six tools return structured JSON payloads and surface domain/validation erro
 | `memory_search` | Ranked BM25 search with progressive-disclosure snippets (English + Spanish stopwords) | `query`, `note_type`, `tags`, `status="active"`, `limit=5`, `snippet_chars=240` |
 | `memory_list` | List notes ordered by `updated_at` descending with optional filters | `note_type`, `tags`, `status="active"`, `limit=10`, `snippet_chars=240` |
 | `memory_read` | Read note content, SHA-256, and wikilink graph neighbors | `note_id`, `include_links=True`, `max_chars=4000` |
-| `memory_upsert` | Atomic create/update with duplicate guard and CAS SHA-256 | `note_id`, `title`, `note_type`, `content`, `tags`, `aliases`, `links`, `expected_sha256`, `force_new=False` |
+| `memory_upsert` | Atomic create/update with per-note locking, duplicate guard, frontmatter preservation, and CAS SHA-256 | `note_id`, `title`, `note_type`, `content`, `tags`, `aliases`, `links`, `expected_sha256`, `force_new=False`, `reactivate=False` |
 | `memory_archive` | Mark a superseded note `archived` while preserving the file | `note_id`, `reason`, `expected_sha256` |
 | `memory_stats` | Active/archived counts, per-type breakdown, DB size, sync time | *(none)* |
 

@@ -6,7 +6,11 @@ import hashlib
 import os
 import re
 import tempfile
-from dataclasses import dataclass
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -14,11 +18,17 @@ from typing import Any
 import yaml
 
 from vault_memory_mcp.errors import (
+    ERR_CONFLICT,
     ERR_INVALID_INPUT,
     ERR_INVALID_PATH,
     ERR_NOT_FOUND,
     VaultMemoryError,
 )
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 NOTE_TYPE_FOLDERS: dict[str, str] = {
     "project": "projects",
@@ -33,6 +43,95 @@ NOTE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
 WIKILINK_PATTERN = re.compile(r"\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]")
 
 _FORBIDDEN_PATH_SUBSTRINGS: tuple[str, ...] = ("..", "/", "\\", ":", "\x00")
+RESERVED_FRONTMATTER_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "type",
+        "title",
+        "status",
+        "tags",
+        "aliases",
+        "updated_at",
+        "archived_at",
+        "archive_reason",
+    }
+)
+LOCK_DIR_NAME = ".vault_memory_locks"
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _get_thread_lock(vault_root: Path, note_id: str) -> threading.Lock:
+    key = (str(vault_root.resolve()), note_id)
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def note_lock(vault_root: Path, note_id: str, *, timeout: float = 10.0) -> Iterator[None]:
+    """Acquire an in-process and cross-process exclusive lock for a single note id."""
+    safe_id = validate_note_id(note_id)
+    thread_lock = _get_thread_lock(vault_root, safe_id)
+    deadline = time.monotonic() + max(0.0, timeout)
+
+    if not thread_lock.acquire(timeout=max(0.0, timeout)):
+        raise VaultMemoryError(
+            ERR_CONFLICT,
+            f"Timed out waiting for lock on note {safe_id!r}.",
+            {"note_id": safe_id},
+        )
+
+    lock_dir = vault_root.resolve() / LOCK_DIR_NAME
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / f"{safe_id}.lock"
+    fh = None
+    os_locked = False
+    try:
+        fh = lock_path.open("a+b")
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\x00")
+            fh.flush()
+        fh.seek(0)
+        fd = fh.fileno()
+
+        while True:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os_locked = True
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise VaultMemoryError(
+                        ERR_CONFLICT,
+                        f"Timed out waiting for file lock on note {safe_id!r}.",
+                        {"note_id": safe_id},
+                    ) from exc
+                time.sleep(0.01)
+
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if os_locked:
+                    if os.name == "nt":
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                fh.close()
+        thread_lock.release()
 
 
 @dataclass(slots=True)
@@ -55,6 +154,7 @@ class NoteRecord:
     outgoing_links: list[str]
     archived_at: str | None = None
     archive_reason: str | None = None
+    extra_frontmatter: dict[str, Any] = field(default_factory=dict)
 
     def to_metadata(self) -> dict[str, Any]:
         """Return a JSON-serializable metadata dictionary matching the frontmatter schema."""
@@ -292,6 +392,7 @@ def serialize_note(
     body: str,
     archived_at: str | None = None,
     archive_reason: str | None = None,
+    extra_frontmatter: dict[str, Any] | None = None,
 ) -> str:
     """Serialize note metadata and Markdown body with deterministic YAML frontmatter."""
     validate_note_id(note_id)
@@ -329,6 +430,10 @@ def serialize_note(
                 {"note_id": note_id},
             )
         frontmatter["archive_reason"] = archive_reason.strip()
+    if extra_frontmatter:
+        for key, value in extra_frontmatter.items():
+            if key not in RESERVED_FRONTMATTER_KEYS:
+                frontmatter[key] = value
 
     dumped_yaml = yaml.safe_dump(
         frontmatter,
@@ -438,6 +543,9 @@ def parse_note_markdown(raw_text: str, *, source_path: str = "<memory>") -> tupl
             )
         archive_reason = raw_reason.strip()
 
+    extra_frontmatter = {
+        key: value for key, value in parsed.items() if key not in RESERVED_FRONTMATTER_KEYS
+    }
     meta: dict[str, Any] = {
         "id": note_id,
         "type": note_type,
@@ -448,6 +556,7 @@ def parse_note_markdown(raw_text: str, *, source_path: str = "<memory>") -> tupl
         "updated_at": updated_at,
         "archived_at": archived_at,
         "archive_reason": archive_reason,
+        "extra_frontmatter": extra_frontmatter,
     }
     clean_body = body.lstrip("\n").rstrip("\n")
     return meta, clean_body
@@ -494,6 +603,7 @@ def load_note_file(vault_root: Path, note_path: Path) -> NoteRecord:
         outgoing_links=extract_wikilinks(body),
         archived_at=meta["archived_at"],
         archive_reason=meta["archive_reason"],
+        extra_frontmatter=dict(meta.get("extra_frontmatter", {})),
     )
 
 

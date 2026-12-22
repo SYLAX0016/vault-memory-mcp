@@ -370,3 +370,88 @@ def test_list_recent_ordering_and_filters(tmp_path: Path) -> None:
         with pytest.raises(VaultMemoryError) as exc_info:
             idx.list_recent(status="invalid")
         assert exc_info.value.code == ERR_INVALID_INPUT
+
+
+def test_sync_skips_malformed_notes_without_breaking_search(tmp_path: Path) -> None:
+    _write_note(
+        tmp_path,
+        note_id="log-good",
+        note_type="log",
+        title="Valid Log Note",
+        body="Healthy note searchable even with broken siblings.",
+    )
+    bad_file = tmp_path / "logs" / "manual-no-frontmatter.md"
+    bad_file.write_text("# Just a plain Obsidian note\nNo YAML here.\n", encoding="utf-8")
+
+    with VaultIndex(tmp_path) as idx:
+        summary = idx.sync()
+        assert summary["indexed"] == 1
+        assert summary["total"] == 2
+        assert len(summary["skipped_errors"]) == 1
+        assert summary["skipped_errors"][0]["path"] == "logs/manual-no-frontmatter.md"
+
+        hits = idx.search("Healthy note")
+        assert [h["id"] for h in hits] == ["log-good"]
+
+
+def test_sync_handles_id_rename_and_duplicate_id_across_files(tmp_path: Path) -> None:
+    note_path = tmp_path / "decisions" / "dec-rename.md"
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    note_path.write_text(
+        "---\n"
+        "id: dec-old-id\n"
+        "type: decision\n"
+        "title: Renamed Note\n"
+        "status: active\n"
+        "tags: []\n"
+        "aliases: []\n"
+        "updated_at: '2026-12-01T10:00:00Z'\n"
+        "---\n\n"
+        "Unique rename body token.\n",
+        encoding="utf-8",
+    )
+
+    with VaultIndex(tmp_path) as idx:
+        s1 = idx.sync()
+        assert s1["indexed"] == 1
+        assert [h["id"] for h in idx.search("Unique rename body")] == ["dec-old-id"]
+
+        # Rename id inside the same file path
+        note_path.write_text(
+            "---\n"
+            "id: dec-new-id\n"
+            "type: decision\n"
+            "title: Renamed Note\n"
+            "status: active\n"
+            "tags: []\n"
+            "aliases: []\n"
+            "updated_at: '2026-12-02T10:00:00Z'\n"
+            "---\n\n"
+            "Unique rename body token updated.\n",
+            encoding="utf-8",
+        )
+        s2 = idx.sync()
+        assert s2["indexed"] == 1
+        assert "skipped_errors" not in s2
+        assert idx.get_note_meta("dec-old-id") is None
+        assert [h["id"] for h in idx.search("Unique rename body")] == ["dec-new-id"]
+
+        # Add a second file claiming the same id -> skipped_errors, no crash
+        dup_path = tmp_path / "decisions" / "dec-duplicate-file.md"
+        dup_path.write_text(
+            "---\n"
+            "id: dec-new-id\n"
+            "type: decision\n"
+            "title: Duplicate ID File\n"
+            "status: active\n"
+            "tags: []\n"
+            "aliases: []\n"
+            "updated_at: '2026-12-03T10:00:00Z'\n"
+            "---\n\n"
+            "Conflicting body.\n",
+            encoding="utf-8",
+        )
+        s3 = idx.sync()
+        assert len(s3["skipped_errors"]) == 1
+        assert s3["skipped_errors"][0]["path"] == "decisions/dec-duplicate-file.md"
+        assert idx.get_note_meta("dec-new-id")["path"] == "decisions/dec-rename.md"

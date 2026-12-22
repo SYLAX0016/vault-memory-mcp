@@ -439,3 +439,138 @@ def test_updating_archived_note_requires_reactivate(tmp_path: Path) -> None:
         assert [h["id"] for h in store.search("Reactivated content")["results"]] == [
             "dec-arch-guard"
         ]
+
+
+def test_mismatched_filename_id_does_not_overwrite_or_cross_operate(tmp_path: Path) -> None:
+    collision_path = tmp_path / "logs" / "file-name.md"
+    collision_path.parent.mkdir(parents=True, exist_ok=True)
+    original_content = (
+        "---\n"
+        "id: other-id\n"
+        "type: log\n"
+        "title: Original Other Note\n"
+        "status: active\n"
+        "tags: [keep]\n"
+        "aliases: []\n"
+        "updated_at: '2026-12-01T10:00:00Z'\n"
+        "---\n\n"
+        "Must never be overwritten or archived via file-name.\n"
+    )
+    collision_path.write_text(original_content, encoding="utf-8")
+
+    with MemoryStore(tmp_path) as store:
+        assert store._resolve_existing_note_path("file-name") is None
+
+        with pytest.raises(VaultMemoryError) as exc_read:
+            store.read("file-name")
+        assert exc_read.value.code == ERR_NOT_FOUND
+
+        with pytest.raises(VaultMemoryError) as exc_archive:
+            store.archive("file-name", "Should not affect other-id")
+        assert exc_archive.value.code == ERR_NOT_FOUND
+        assert collision_path.read_text(encoding="utf-8") == original_content
+
+        # Creating with the colliding filename must return ERR_CONFLICT even with force_new=True
+        for force_new in (False, True):
+            with pytest.raises(VaultMemoryError) as exc_upsert:
+                store.upsert(
+                    note_id="file-name",
+                    title="Completely Different Title",
+                    note_type="log",
+                    content="Attempted overwrite.",
+                    force_new=force_new,
+                )
+            assert exc_upsert.value.code == ERR_CONFLICT
+            assert str(tmp_path) not in exc_upsert.value.message
+            assert tmp_path.as_posix() not in exc_upsert.value.message
+            assert collision_path.read_text(encoding="utf-8") == original_content
+
+        # When another file holds id: file-name, resolution falls back to the index
+        real_path = tmp_path / "logs" / "real-file-name.md"
+        real_path.write_text(
+            "---\n"
+            "id: file-name\n"
+            "type: log\n"
+            "title: Actual File Name Note\n"
+            "status: active\n"
+            "tags: [target]\n"
+            "aliases: []\n"
+            "updated_at: '2026-12-02T10:00:00Z'\n"
+            "---\n\n"
+            "Real body for file-name.\n",
+            encoding="utf-8",
+        )
+        assert store._resolve_existing_note_path("file-name") == real_path.resolve()
+
+        read_real = store.read("file-name")
+        assert read_real["id"] == "file-name"
+        assert "Real body" in read_real["content"]
+
+        updated = store.upsert(
+            note_id="file-name",
+            title="Actual File Name Note",
+            note_type="log",
+            content="Updated real body.",
+            expected_sha256=read_real["sha256"],
+        )
+        assert updated["action"] == "updated"
+        assert updated["path"] == "logs/real-file-name.md"
+        assert collision_path.read_text(encoding="utf-8") == original_content
+
+        archived = store.archive(
+            "file-name",
+            "Retired target",
+            expected_sha256=updated["sha256"],
+        )
+        assert archived["id"] == "file-name"
+        assert archived["status"] == "archived"
+        assert collision_path.read_text(encoding="utf-8") == original_content
+
+
+def test_cli_search_list_stats_report_skipped_errors_with_relative_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with MemoryStore(tmp_path) as store:
+        store.upsert(
+            note_id="log-healthy",
+            title="Healthy Entry",
+            note_type="log",
+            content="Searchable healthy content.",
+            force_new=True,
+        )
+
+    assert cli.main(["--vault", str(tmp_path), "search", "healthy"]) == 0
+    clean_search = json.loads(capsys.readouterr().out)
+    assert clean_search["skipped_errors"] == []
+
+    bad_path = tmp_path / "logs" / "bad-status.md"
+    bad_path.write_text(
+        "---\n"
+        "id: log-bad-status\n"
+        "type: log\n"
+        "title: Bad Status Note\n"
+        "status: archivd\n"
+        "tags: []\n"
+        "aliases: []\n"
+        "updated_at: '2026-12-01T10:00:00Z'\n"
+        "---\n\n"
+        "Invalid status typo.\n",
+        encoding="utf-8",
+    )
+
+    for argv in (
+        ["--vault", str(tmp_path), "search", "healthy"],
+        ["--vault", str(tmp_path), "list"],
+        ["--vault", str(tmp_path), "stats"],
+    ):
+        assert cli.main(argv) == 0
+        raw_out = capsys.readouterr().out
+        payload = json.loads(raw_out)
+        assert "skipped_errors" in payload
+        assert len(payload["skipped_errors"]) == 1
+        err_entry = payload["skipped_errors"][0]
+        assert err_entry["path"] == "logs/bad-status.md"
+        assert "logs/bad-status.md" in err_entry["error"]
+        assert str(tmp_path) not in raw_out
+        assert tmp_path.as_posix() not in raw_out
+        assert repr(str(tmp_path))[1:-1] not in raw_out

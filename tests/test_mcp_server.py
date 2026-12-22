@@ -469,3 +469,56 @@ def test_cli_accepts_vault_before_and_after_subcommand(tmp_path: Path) -> None:
         vault_root, db_path = cli._resolve_paths(args)
         assert vault_root == tmp_path.resolve()
         assert db_path is None
+
+
+def test_mcp_search_list_stats_include_relative_skipped_errors(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    server = create_mcp_server(vault_dir)
+
+    async def scenario() -> None:
+        await server.call_tool(
+            "memory_upsert",
+            {
+                "note_id": "log-ok",
+                "title": "Healthy MCP Note",
+                "note_type": "log",
+                "content": "Valid searchable MCP content.",
+            },
+        )
+
+        clean_stats = _extract_payload(await server.call_tool("memory_stats", {}))
+        assert clean_stats["skipped_errors"] == []
+
+        bad_note = vault_dir / "logs" / "bad-status.md"
+        bad_note.write_text(
+            "---\n"
+            "id: log-bad-status\n"
+            "type: log\n"
+            "title: Bad Status Note\n"
+            "status: archivd\n"
+            "tags: []\n"
+            "aliases: []\n"
+            "updated_at: '2026-12-01T10:00:00Z'\n"
+            "---\n\n"
+            "Broken frontmatter.\n",
+            encoding="utf-8",
+        )
+
+        for tool_name, tool_args in (
+            ("memory_search", {"query": "searchable MCP"}),
+            ("memory_list", {}),
+            ("memory_stats", {}),
+        ):
+            payload = _extract_payload(await server.call_tool(tool_name, tool_args))
+            assert "skipped_errors" in payload
+            assert len(payload["skipped_errors"]) == 1
+            err_entry = payload["skipped_errors"][0]
+            assert err_entry["path"] == "logs/bad-status.md"
+            assert "logs/bad-status.md" in err_entry["error"]
+            serialized = json.dumps(payload)
+            assert str(vault_dir) not in serialized
+            assert vault_dir.as_posix() not in serialized
+            assert repr(str(vault_dir))[1:-1] not in serialized
+
+    asyncio.run(scenario())

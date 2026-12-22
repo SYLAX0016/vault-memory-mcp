@@ -439,6 +439,27 @@ class VaultIndex:
             self._upsert_record_in_tx(conn, record)
             self._set_last_sync(conn, utc_now_iso())
 
+    def _sanitize_sync_error(self, message: str, file_path: Path, rel_path: str) -> str:
+        """Replace absolute file or vault root paths in sync error messages."""
+        sanitized = message
+        file_variants = dict.fromkeys(
+            (str(file_path), str(file_path).replace("\\", "\\\\"), file_path.as_posix())
+        )
+        for variant in sorted(file_variants, key=len, reverse=True):
+            if variant and variant in sanitized:
+                sanitized = sanitized.replace(variant, rel_path)
+        root_variants = dict.fromkeys(
+            (
+                str(self.vault_root),
+                str(self.vault_root).replace("\\", "\\\\"),
+                self.vault_root.as_posix(),
+            )
+        )
+        for variant in sorted(root_variants, key=len, reverse=True):
+            if variant and variant in sanitized:
+                sanitized = sanitized.replace(variant, "<vault>")
+        return sanitized
+
     def sync(self) -> dict[str, Any]:
         """Incrementally synchronize the index with Markdown notes in the four vault folders."""
         conn = self._ensure_conn()
@@ -465,9 +486,9 @@ class VaultIndex:
                     removed_count += 1
 
             for rel_path, file_path in disk_rel_paths.items():
+                existing = by_path.get(rel_path)
                 try:
                     stat_res = file_path.stat()
-                    existing = by_path.get(rel_path)
                     if (
                         existing is not None
                         and existing["mtime_ns"] == stat_res.st_mtime_ns
@@ -493,7 +514,12 @@ class VaultIndex:
                     self._upsert_record_in_tx(conn, record, reject_duplicate_id_path=True)
                     indexed_count += 1
                 except (VaultMemoryError, UnicodeDecodeError, OSError) as exc:
-                    msg = exc.message if isinstance(exc, VaultMemoryError) else str(exc)
+                    if existing is not None:
+                        conn.execute("DELETE FROM notes_fts WHERE id = ?", (existing["id"],))
+                        conn.execute("DELETE FROM notes_meta WHERE id = ?", (existing["id"],))
+                        removed_count += 1
+                    raw_msg = exc.message if isinstance(exc, VaultMemoryError) else str(exc)
+                    msg = self._sanitize_sync_error(raw_msg, file_path, rel_path)
                     skipped_errors.append({"path": rel_path, "error": msg})
 
             self._set_last_sync(conn, utc_now_iso())

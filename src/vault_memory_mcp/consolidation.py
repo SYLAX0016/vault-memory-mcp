@@ -120,6 +120,7 @@ class MemoryStore:
         return {
             "results": results,
             "total_indexed": self.index.total_indexed(),
+            "skipped_errors": list(self.index.last_sync_errors),
         }
 
     def list_recent(
@@ -143,20 +144,25 @@ class MemoryStore:
         return {
             "results": results,
             "total_indexed": self.index.total_indexed(),
+            "skipped_errors": list(self.index.last_sync_errors),
         }
 
     def _resolve_existing_note_path(self, safe_id: str) -> Path | None:
-        """Locate an existing note by filename first, falling back to the SQLite index."""
+        """Locate an existing note by filename (if its id matches), else via the SQLite index."""
         direct = find_note_path(self.vault_root, safe_id)
         if direct is not None:
-            return direct
+            direct_record = load_note_file(self.vault_root, direct)
+            if direct_record.id == safe_id:
+                return direct
         self.index.sync()
         meta = self.index.get_note_meta(safe_id)
         if meta is None:
             return None
         candidate = (self.vault_root / meta["path"]).resolve()
         if candidate.is_relative_to(self.vault_root) and candidate.is_file():
-            return candidate
+            candidate_record = load_note_file(self.vault_root, candidate)
+            if candidate_record.id == safe_id:
+                return candidate
         return None
 
     def read(
@@ -307,6 +313,18 @@ class MemoryStore:
                 extra_frontmatter = {}
                 pre_write_sha = None
 
+                target_path = resolve_note_path(self.vault_root, note_type, safe_id)
+                if target_path.exists() or target_path.is_symlink():
+                    rel_target = target_path.relative_to(self.vault_root).as_posix()
+                    raise VaultMemoryError(
+                        ERR_CONFLICT,
+                        f"Target note file {rel_target!r} already exists.",
+                        {
+                            "note_id": safe_id,
+                            "path": rel_target,
+                        },
+                    )
+
                 if not force_new:
                     self._check_duplicates(
                         title=title.strip(),
@@ -315,7 +333,6 @@ class MemoryStore:
                     )
 
                 ensure_vault_dirs(self.vault_root)
-                target_path = resolve_note_path(self.vault_root, note_type, safe_id)
                 action = "created"
                 status = "active"
                 archived_at = None
@@ -336,6 +353,16 @@ class MemoryStore:
                 archive_reason=archive_reason,
                 extra_frontmatter=extra_frontmatter,
             )
+            if pre_write_sha is None and (target_path.exists() or target_path.is_symlink()):
+                rel_target = target_path.relative_to(self.vault_root).as_posix()
+                raise VaultMemoryError(
+                    ERR_CONFLICT,
+                    f"Target note file {rel_target!r} already exists.",
+                    {
+                        "note_id": safe_id,
+                        "path": rel_target,
+                    },
+                )
             if pre_write_sha is not None and target_path.is_file():
                 current_disk_sha = compute_file_sha256(target_path)
                 if current_disk_sha != pre_write_sha:
@@ -487,4 +514,6 @@ class MemoryStore:
     def stats(self) -> dict[str, Any]:
         """Sync index and return vault/index statistics."""
         self.index.sync()
-        return self.index.stats()
+        stats = self.index.stats()
+        stats["skipped_errors"] = list(self.index.last_sync_errors)
+        return stats

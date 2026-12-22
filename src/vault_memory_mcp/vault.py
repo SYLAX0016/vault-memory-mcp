@@ -572,19 +572,19 @@ def load_note_file(vault_root: Path, note_path: Path) -> NoteRecord:
             "Note path escapes the vault root.",
             {"path": str(resolved_path)},
         )
+    rel_path = resolved_path.relative_to(root_resolved).as_posix()
     if not resolved_path.is_file():
         raise VaultMemoryError(
             ERR_NOT_FOUND,
-            f"Note file not found: {resolved_path}",
-            {"path": str(resolved_path)},
+            f"Note file not found: {rel_path}",
+            {"path": rel_path},
         )
 
     raw_bytes = resolved_path.read_bytes()
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     stat_res = resolved_path.stat()
     raw_text = raw_bytes.decode("utf-8")
-    meta, body = parse_note_markdown(raw_text, source_path=str(resolved_path))
-    rel_path = resolved_path.relative_to(root_resolved).as_posix()
+    meta, body = parse_note_markdown(raw_text, source_path=rel_path)
 
     return NoteRecord(
         id=meta["id"],

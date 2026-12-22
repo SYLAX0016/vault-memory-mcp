@@ -455,3 +455,115 @@ def test_sync_handles_id_rename_and_duplicate_id_across_files(tmp_path: Path) ->
         assert len(s3["skipped_errors"]) == 1
         assert s3["skipped_errors"][0]["path"] == "decisions/dec-duplicate-file.md"
         assert idx.get_note_meta("dec-new-id")["path"] == "decisions/dec-rename.md"
+
+
+def test_sync_removes_note_when_frontmatter_becomes_invalid_and_reindexes_on_fix(
+    tmp_path: Path,
+) -> None:
+    note_path = _write_note(
+        tmp_path,
+        note_id="log-corrupt-later",
+        note_type="log",
+        title="Initially Valid Log",
+        body="Unique corrupt_later_token body.",
+    )
+
+    with VaultIndex(tmp_path) as idx:
+        s1 = idx.sync()
+        assert s1 == {"indexed": 1, "skipped": 0, "removed": 0, "total": 1}
+        assert [h["id"] for h in idx.search("corrupt_later_token")] == ["log-corrupt-later"]
+
+        # Corrupt frontmatter with an invalid status
+        note_path.write_text(
+            "---\n"
+            "id: log-corrupt-later\n"
+            "type: log\n"
+            "title: Initially Valid Log\n"
+            "status: archivd\n"
+            "tags: []\n"
+            "aliases: []\n"
+            "updated_at: '2026-12-02T10:00:00Z'\n"
+            "---\n\n"
+            "Unique corrupt_later_token body.\n",
+            encoding="utf-8",
+        )
+        s2 = idx.sync()
+        assert s2["removed"] == 1
+        assert len(s2["skipped_errors"]) == 1
+        err_entry = s2["skipped_errors"][0]
+        assert err_entry["path"] == "logs/log-corrupt-later.md"
+        assert "logs/log-corrupt-later.md" in err_entry["error"]
+        assert str(tmp_path) not in err_entry["error"]
+        assert tmp_path.as_posix() not in err_entry["error"]
+        assert idx.search("corrupt_later_token", status="all") == []
+        conn = idx._ensure_conn()
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM notes_meta WHERE id = ?", ("log-corrupt-later",)
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM notes_fts WHERE id = ?", ("log-corrupt-later",)
+            ).fetchone()[0]
+            == 0
+        )
+
+        # Repeated sync while still broken does not double-count removal
+        s3 = idx.sync()
+        assert s3["removed"] == 0
+        assert len(s3["skipped_errors"]) == 1
+
+        # Fix the frontmatter -> note is indexed again
+        _write_note(
+            tmp_path,
+            note_id="log-corrupt-later",
+            note_type="log",
+            title="Restored Valid Log",
+            body="Unique restored_after_fix_token body.",
+            updated_at="2026-12-03T10:00:00Z",
+        )
+        s4 = idx.sync()
+        assert s4["indexed"] == 1
+        assert "skipped_errors" not in s4
+        assert [h["id"] for h in idx.search("restored_after_fix_token")] == ["log-corrupt-later"]
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM notes_meta WHERE id = ?", ("log-corrupt-later",)
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM notes_fts WHERE id = ?", ("log-corrupt-later",)
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_sync_sanitizes_absolute_paths_from_oserror_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_path = _write_note(
+        tmp_path,
+        note_id="log-unreadable",
+        note_type="log",
+        title="Unreadable Log",
+        body="Body.",
+    )
+
+    def raise_perm_error(vault_root: Path, note_path: Path) -> None:
+        raise PermissionError(13, "Permission denied", str(bad_path))
+
+    monkeypatch.setattr("vault_memory_mcp.index.load_note_file", raise_perm_error)
+
+    with VaultIndex(tmp_path) as idx:
+        summary = idx.sync()
+        assert len(summary["skipped_errors"]) == 1
+        err_entry = summary["skipped_errors"][0]
+        assert err_entry["path"] == "logs/log-unreadable.md"
+        assert "logs/log-unreadable.md" in err_entry["error"]
+        assert str(tmp_path) not in err_entry["error"]
+        assert tmp_path.as_posix() not in err_entry["error"]
+        assert repr(str(tmp_path))[1:-1] not in err_entry["error"]

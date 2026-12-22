@@ -16,29 +16,40 @@ Most agent memory layers force a bad trade-off between an opaque vector database
 
 ## Benchmark
 
-Measured offline on the included 40-note vault (`evals/sample_vault`) and 30-query suite (`evals/queries.jsonl`) via `python evals/run_eval.py --assert-thresholds`:
+Measured offline on the included 40-note vault (`evals/sample_vault`) and 40-query suite (`evals/queries.jsonl`, keeping the original 30 queries plus 10 `ranking_disambiguation` queries fixed prior to measurement) via `python evals/run_eval.py --assert-thresholds`. MCP latency is measured end-to-end with `store.search()`, including incremental `sync()`.
 
 ### Global Comparison
 
 | Method | Recall@3 | MRR | Stale-Leak Rate (%) | Token Reduction (%) | P95 Latency (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Full-Context Dump | 1.000 | 0.078 | 33.3% | 0.0% | 0.02 |
-| Naive Grep | 0.867 | 0.700 | 33.3% | 93.6% | 86.59 |
-| Vault Memory MCP | 0.867 | 0.867 | 0.0% | 96.8% | 6.81 |
+| Full-Context Dump | 1.000 | 0.068 | 25.0% | 0.0% | 0.01 |
+| Naive Grep | 0.900 | 0.750 | 25.0% | 93.3% | 36.31 |
+| Grep (active only) | 0.900 | 0.887 | 0.0% | 93.4% | 2.35 |
+| Vault Memory MCP | 0.900 | 0.900 | 0.0% | 96.6% | 333.12 |
 
 ### Vault Memory MCP — Per-Bucket Breakdown
 
 | Bucket | Queries | Recall@3 | MRR | Stale-Leak Rate (%) | Token Reduction (%) | P95 Latency (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| exact_technical | 10 | 1.000 | 1.000 | 0.0% | 97.9% | 6.59 |
-| stale_superseded | 10 | 1.000 | 1.000 | 0.0% | 96.2% | 28.77 |
-| paraphrase_hard | 10 | 0.600 | 0.600 | 0.0% | 96.3% | 6.81 |
+| exact_technical | 10 | 1.000 | 1.000 | 0.0% | 97.8% | 264.94 |
+| stale_superseded | 10 | 1.000 | 1.000 | 0.0% | 96.1% | 647.32 |
+| paraphrase_hard | 10 | 0.600 | 0.600 | 0.0% | 96.3% | 74.95 |
+| ranking_disambiguation | 10 | 1.000 | 1.000 | 0.0% | 96.0% | 77.86 |
+
+### Grep (active only) — Per-Bucket Breakdown
+
+| Bucket | Queries | Recall@3 | MRR | Stale-Leak Rate (%) | Token Reduction (%) | P95 Latency (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| exact_technical | 10 | 1.000 | 1.000 | 0.0% | 95.9% | 5.64 |
+| stale_superseded | 10 | 1.000 | 1.000 | 0.0% | 92.4% | 2.87 |
+| paraphrase_hard | 10 | 0.600 | 0.600 | 0.0% | 93.0% | 2.34 |
+| ranking_disambiguation | 10 | 1.000 | 0.950 | 0.0% | 92.4% | 2.35 |
 
 ```text
-Queries: 30 | Baseline full-dump tokens/query: 8337.2 | Total runtime: 1.449s
+Queries: 40 | Baseline full-dump tokens/query: 8337.2 | Total runtime: 5.608s
 ```
 
-> **Engineering note on `paraphrase_hard` (`0.600` Recall@3 / MRR):** `vault-memory-mcp` intentionally uses pure SQLite FTS5 (Porter stemming + weighted BM25 across `title`, `tags`, `aliases`, and `body`) with zero external model or daemon dependencies. On exact technical identifiers and superseded-decision filtering it achieves `1.000` Recall@3 and `0.0%` stale leaks at `96.8%` token reduction and sub-10ms P95 latency, while purely paraphrased queries that share few lexical stems with target notes (e.g., `"servers disagreeing about the current wall time"` -> `NTP` / `clock_skew`) trade semantic recall for zero-setup determinism.
+> **Honest benchmark notes:** Adding an active-only grep baseline narrows the retrieval-quality gap considerably on this 40-note corpus: both `Grep (active only)` and `Vault Memory MCP` tie on Recall@3 (`0.900`) and Stale-Leak Rate (`0.0%`), while MCP edges ahead on MRR (`0.900` vs `0.887`, driven by `1.000` vs `0.950` on `ranking_disambiguation`) and token reduction (`96.6%` vs `93.4%`, via bounded 240-char snippets instead of full raw files). Purely paraphrased queries (`paraphrase_hard`: `0.600` Recall@3 / MRR) remain the main limitation of dependency-free lexical matching. Measuring `store.search()` end-to-end (including incremental `sync()`) exposes the filesystem scan cost (`333.12 ms` P95 on Windows NTFS in this commit, exceeding the `50.0 ms` threshold while `idx.search()` alone stays sub-2ms).
 
 ## Quickstart
 

@@ -52,13 +52,13 @@ def test_sample_vault_dataset_integrity() -> None:
 
 
 def test_queries_jsonl_integrity() -> None:
-    """Verify 30 queries across 3 buckets with valid note ID references."""
+    """Verify 40 queries across 4 buckets with valid note ID references."""
     note_ids = {
         load_note_file(DEFAULT_VAULT_DIR, path).id
         for path in iter_vault_note_files(DEFAULT_VAULT_DIR)
     }
     queries = load_queries(DEFAULT_QUERIES_PATH)
-    assert len(queries) == 30
+    assert len(queries) == 40
 
     bucket_counts = Counter(q["bucket"] for q in queries)
     assert dict(bucket_counts) == {bucket: 10 for bucket in BUCKETS}
@@ -81,7 +81,7 @@ def test_run_benchmark_and_thresholds_pass(tmp_path: Path) -> None:
     assert json_out.is_file()
 
     report = json.loads(json_out.read_text(encoding="utf-8"))
-    assert report["queries_count"] == 30
+    assert report["queries_count"] == 40
     assert check_thresholds(report) == []
 
     mcp = report["methods"]["Vault Memory MCP"]
@@ -93,6 +93,11 @@ def test_run_benchmark_and_thresholds_pass(tmp_path: Path) -> None:
 
     naive = report["methods"]["Naive Grep"]
     assert naive["stale_leak_rate_pct"] > 0.0
+
+    grep_active = report["methods"]["Grep (active only)"]
+    assert grep_active["stale_leak_rate_pct"] == 0.0
+    assert set(report["grep_active_by_bucket"].keys()) == set(BUCKETS)
+    assert set(report["vault_memory_mcp_by_bucket"].keys()) == set(BUCKETS)
 
     stray_dbs = list((REPO_ROOT / "evals").rglob("*.sqlite3")) + list(
         (REPO_ROOT / "evals").rglob("*.db")

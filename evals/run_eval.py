@@ -20,7 +20,12 @@ EVALS_DIR = Path(__file__).resolve().parent
 DEFAULT_VAULT_DIR = EVALS_DIR / "sample_vault"
 DEFAULT_QUERIES_PATH = EVALS_DIR / "queries.jsonl"
 
-BUCKETS: tuple[str, ...] = ("exact_technical", "stale_superseded", "paraphrase_hard")
+BUCKETS: tuple[str, ...] = (
+    "exact_technical",
+    "stale_superseded",
+    "paraphrase_hard",
+    "ranking_disambiguation",
+)
 
 THRESHOLDS = {
     "stale_leak_rate_pct_eq": 0.0,
@@ -34,16 +39,35 @@ THRESHOLDS = {
 
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
 _FRONTMATTER_ID_RE = re.compile(r"^id:\s*([^\s#]+)", flags=re.MULTILINE)
+_FRONTMATTER_ARCHIVED_RE = re.compile(
+    r"""^status:\s*["']?archived["']?\s*$""", flags=re.MULTILINE
+)
 
 
-def _load_raw_corpus(vault_root: Path) -> list[tuple[str, str, str]]:
-    """Load (note_id, raw_text, lowered_text) once for non-MCP baselines."""
-    corpus: list[tuple[str, str, str]] = []
+def _extract_frontmatter(raw_text: str) -> str:
+    """Return the YAML frontmatter block if present, otherwise an empty string."""
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.startswith("---\n"):
+        return ""
+    rest = normalized[4:]
+    closing_idx = rest.find("\n---\n")
+    if closing_idx != -1:
+        return rest[:closing_idx]
+    if rest.endswith("\n---"):
+        return rest[:-4]
+    return ""
+
+
+def _load_raw_corpus(vault_root: Path) -> list[tuple[str, str, str, bool]]:
+    """Load (note_id, raw_text, lowered_text, is_archived) once for non-MCP baselines."""
+    corpus: list[tuple[str, str, str, bool]] = []
     for path in sorted(iter_vault_note_files(vault_root)):
         raw_text = path.read_text(encoding="utf-8")
-        match = _FRONTMATTER_ID_RE.search(raw_text[:1024])
+        frontmatter = _extract_frontmatter(raw_text)
+        match = _FRONTMATTER_ID_RE.search(frontmatter or raw_text[:1024])
         note_id = match.group(1) if match else path.stem
-        corpus.append((note_id, raw_text, raw_text.lower()))
+        is_archived = bool(frontmatter and _FRONTMATTER_ARCHIVED_RE.search(frontmatter))
+        corpus.append((note_id, raw_text, raw_text.lower(), is_archived))
     return corpus
 
 
@@ -138,13 +162,13 @@ def _summarize_records(
 
 
 def _eval_full_context_dump(
-    corpus: list[tuple[str, str, str]],
+    corpus: list[tuple[str, str, str, bool]],
     queries: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], int]:
     """Evaluate dumping every Markdown file in the vault into context."""
-    raw_texts = [raw_text for _, raw_text, _ in corpus]
+    raw_texts = [raw_text for _, raw_text, _, _ in corpus]
     baseline_chars = len("\n\n".join(raw_texts))
-    all_ids = [nid for nid, _, _ in corpus]
+    all_ids = [nid for nid, _, _, _ in corpus]
 
     records: list[dict[str, Any]] = []
     for q in queries:
@@ -168,13 +192,14 @@ def _eval_full_context_dump(
     return _summarize_records(records, baseline_chars=baseline_chars), baseline_chars
 
 
-def _eval_naive_grep(
-    corpus: list[tuple[str, str, str]],
+def _eval_grep_baseline(
+    corpus: list[tuple[str, str, str, bool]],
     queries: list[dict[str, Any]],
     *,
     baseline_chars: int,
-) -> dict[str, Any]:
-    """Evaluate un-filtered keyword grep returning top-3 raw Markdown files."""
+    exclude_archived: bool,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Evaluate keyword grep returning top-3 raw Markdown files."""
     records: list[dict[str, Any]] = []
     for q in queries:
         t0 = time.perf_counter()
@@ -182,7 +207,9 @@ def _eval_naive_grep(
         scored: list[tuple[int, int, str, str]] = []
         if tokens:
             pattern = re.compile(r"\b(?:" + "|".join(re.escape(tok) for tok in tokens) + r")\b")
-            for nid, raw_text, lowered in corpus:
+            for nid, raw_text, lowered, is_archived in corpus:
+                if exclude_archived and is_archived:
+                    continue
                 matches = pattern.findall(lowered)
                 if matches:
                     scored.append((len(set(matches)), len(matches), nid, raw_text))
@@ -205,7 +232,12 @@ def _eval_naive_grep(
             }
         )
 
-    return _summarize_records(records, baseline_chars=baseline_chars)
+    global_summary = _summarize_records(records, baseline_chars=baseline_chars)
+    by_bucket: dict[str, dict[str, Any]] = {}
+    for bucket in BUCKETS:
+        bucket_records = [r for r in records if r["bucket"] == bucket]
+        by_bucket[bucket] = _summarize_records(bucket_records, baseline_chars=baseline_chars)
+    return global_summary, by_bucket
 
 
 def _eval_vault_memory_mcp(
@@ -214,19 +246,17 @@ def _eval_vault_memory_mcp(
     *,
     baseline_chars: int,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Evaluate MemoryStore FTS5 + status filtering using an isolated temp DB."""
+    """Evaluate MemoryStore.search() (includes incremental sync()) using an isolated temp DB."""
     records: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="vault_eval_") as tmp_dir:
         db_path = Path(tmp_dir) / "eval_index.sqlite3"
         with MemoryStore(vault_root, db_path=db_path) as store:
             store.reindex()
-            total_indexed = store.index.total_indexed()
             for q in queries:
                 t0 = time.perf_counter()
-                results = store.index.search(
+                payload = store.search(
                     q["query"], status="active", limit=3, snippet_chars=240
                 )
-                payload = {"results": results, "total_indexed": total_indexed}
                 serialized = json.dumps(payload, ensure_ascii=False)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -252,13 +282,18 @@ def _eval_vault_memory_mcp(
 
 
 def run_benchmark(vault_root: Path, queries_path: Path) -> dict[str, Any]:
-    """Execute the full benchmark suite across all three retrieval methods."""
+    """Execute the full benchmark suite across all four retrieval methods."""
     t_start = time.perf_counter()
     queries = load_queries(queries_path)
     corpus = _load_raw_corpus(vault_root)
 
     full_dump_summary, baseline_chars = _eval_full_context_dump(corpus, queries)
-    naive_grep_summary = _eval_naive_grep(corpus, queries, baseline_chars=baseline_chars)
+    naive_grep_summary, _ = _eval_grep_baseline(
+        corpus, queries, baseline_chars=baseline_chars, exclude_archived=False
+    )
+    grep_active_summary, grep_active_by_bucket = _eval_grep_baseline(
+        corpus, queries, baseline_chars=baseline_chars, exclude_archived=True
+    )
     mcp_global, mcp_by_bucket = _eval_vault_memory_mcp(
         vault_root, queries, baseline_chars=baseline_chars
     )
@@ -274,8 +309,10 @@ def run_benchmark(vault_root: Path, queries_path: Path) -> dict[str, Any]:
         "methods": {
             "Full-Context Dump": full_dump_summary,
             "Naive Grep": naive_grep_summary,
+            "Grep (active only)": grep_active_summary,
             "Vault Memory MCP": mcp_global,
         },
+        "grep_active_by_bucket": grep_active_by_bucket,
         "vault_memory_mcp_by_bucket": mcp_by_bucket,
     }
 
@@ -333,7 +370,12 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         "| Method | Recall@3 | MRR | Stale-Leak Rate (%) | Token Reduction (%) | P95 Latency (ms) |"
     )
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
-    for method_name in ("Full-Context Dump", "Naive Grep", "Vault Memory MCP"):
+    for method_name in (
+        "Full-Context Dump",
+        "Naive Grep",
+        "Grep (active only)",
+        "Vault Memory MCP",
+    ):
         m = report["methods"][method_name]
         lines.append(
             f"| {method_name} | {m['recall_at_3']:.3f} | {m['mrr']:.3f} | "
@@ -351,6 +393,22 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for bucket in BUCKETS:
         b = report["vault_memory_mcp_by_bucket"][bucket]
+        lines.append(
+            f"| {bucket} | {b['count']} | {b['recall_at_3']:.3f} | {b['mrr']:.3f} | "
+            f"{b['stale_leak_rate_pct']:.1f}% | {b['token_reduction_pct']:.1f}% | "
+            f"{b['p95_latency_ms']:.2f} |"
+        )
+
+    lines.append("")
+    lines.append("## Grep (active only) — Per-Bucket Breakdown")
+    lines.append("")
+    lines.append(
+        "| Bucket | Queries | Recall@3 | MRR | Stale-Leak Rate (%) | "
+        "Token Reduction (%) | P95 Latency (ms) |"
+    )
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for bucket in BUCKETS:
+        b = report["grep_active_by_bucket"][bucket]
         lines.append(
             f"| {bucket} | {b['count']} | {b['recall_at_3']:.3f} | {b['mrr']:.3f} | "
             f"{b['stale_leak_rate_pct']:.1f}% | {b['token_reduction_pct']:.1f}% | "

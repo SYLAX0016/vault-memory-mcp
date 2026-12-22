@@ -28,3 +28,13 @@
 {"id": "q28", "bucket": "paraphrase_hard", "query": "letting running user requests finish when scaling down servers", "expected_ids": ["pref-graceful-shutdown-drain"], "stale_ids": []}
 {"id": "q29", "bucket": "paraphrase_hard", "query": "why fresh worker instances are sluggish during the first minute", "expected_ids": ["log-cold-start-profiling"], "stale_ids": []}
 {"id": "q30", "bucket": "paraphrase_hard", "query": "servers disagreeing about the current wall time across datacenters", "expected_ids": ["log-clock-skew-drift"], "stale_ids": []}
+{"id": "q31", "bucket": "ranking_disambiguation", "query": "billing cluster postgres pgbouncer migration findings", "expected_ids": ["log-pgbouncer-rollout-notes"], "stale_ids": []}
+{"id": "q32", "bucket": "ranking_disambiguation", "query": "postgres database schema lock timeout", "expected_ids": ["pref-sql-migrations-zero-downtime"], "stale_ids": []}
+{"id": "q33", "bucket": "ranking_disambiguation", "query": "nvme wal sync benchmark iops latency", "expected_ids": ["log-nvme-wear-benchmark"], "stale_ids": []}
+{"id": "q34", "bucket": "ranking_disambiguation", "query": "storage wal group commit durability decision", "expected_ids": ["dec-wal-fsync-batched"], "stale_ids": []}
+{"id": "q35", "bucket": "ranking_disambiguation", "query": "eu-west retry storm outage postmortem", "expected_ids": ["log-v241-outage-postmortem"], "stale_ids": []}
+{"id": "q36", "bucket": "ranking_disambiguation", "query": "gateway latency p99_budget_ms incident root cause", "expected_ids": ["log-slo-burn-incident"], "stale_ids": []}
+{"id": "q37", "bucket": "ranking_disambiguation", "query": "canary traffic rollout error ratio guardrail", "expected_ids": ["proj-canary-router"], "stale_ids": []}
+{"id": "q38", "bucket": "ranking_disambiguation", "query": "auth jwt ed25519 scim rotation service", "expected_ids": ["proj-identity-core"], "stale_ids": []}
+{"id": "q39", "bucket": "ranking_disambiguation", "query": "protobuf grpc schema field evolution rules", "expected_ids": ["pref-protobuf-compat"], "stale_ids": []}
+{"id": "q40", "bucket": "ranking_disambiguation", "query": "storage artifact backup checksum snapshot", "expected_ids": ["proj-artifact-vault"], "stale_ids": []}

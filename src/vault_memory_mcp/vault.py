@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -233,38 +234,146 @@ def resolve_note_path(vault_root: Path, note_type: str, note_id: str) -> Path:
     return target
 
 
+def _is_reparse_or_symlink(entry: os.DirEntry[str], st: os.stat_result) -> bool:
+    """Return True if a directory entry is a symlink or Windows reparse point (e.g. junction)."""
+    if entry.is_symlink():
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag))
+
+
+def _stat_is_reparse_or_symlink(st: os.stat_result) -> bool:
+    """Return True if an lstat result represents a symlink or Windows reparse point."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag))
+
+
+def _has_hidden_segment(parts: tuple[str, ...]) -> bool:
+    return any(part.startswith(".") for part in parts)
+
+
+def iter_vault_note_entries(vault_root: Path) -> list[tuple[Path, str, int, int]]:
+    """Recursively return sorted (path, rel_path, mtime_ns, size_bytes) for Markdown notes.
+
+    Walks projects/, decisions/, preferences/, and logs/, skipping hidden directories
+    and symlinks/reparse points that resolve outside the vault or into hidden folders.
+    """
+    root_resolved = vault_root.resolve()
+    visited_dirs: set[Path] = set()
+    seen_files: dict[str, tuple[Path, str, int, int]] = {}
+
+    for folder in NOTE_TYPE_FOLDERS.values():
+        folder_path = root_resolved / folder
+        try:
+            folder_st = os.lstat(folder_path)
+        except OSError:
+            continue
+        if _stat_is_reparse_or_symlink(folder_st):
+            try:
+                folder_resolved = folder_path.resolve()
+                if not folder_resolved.is_dir():
+                    continue
+            except OSError:
+                continue
+            if not folder_resolved.is_relative_to(root_resolved):
+                continue
+            folder_rel_parts = folder_resolved.relative_to(root_resolved).parts
+            if _has_hidden_segment(folder_rel_parts):
+                continue
+            folder_rel = "/".join(folder_rel_parts)
+        elif stat.S_ISDIR(folder_st.st_mode):
+            folder_resolved = folder_path
+            folder_rel = folder
+        else:
+            continue
+
+        stack: list[tuple[Path, str]] = [(folder_resolved, folder_rel)]
+        while stack:
+            current_dir, current_rel = stack.pop()
+            if current_dir in visited_dirs:
+                continue
+            visited_dirs.add(current_dir)
+            try:
+                with os.scandir(current_dir) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+
+            for entry in entries:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+
+                if _is_reparse_or_symlink(entry, st):
+                    try:
+                        target = Path(entry.path).resolve()
+                    except OSError:
+                        continue
+                    if not target.is_relative_to(root_resolved):
+                        continue
+                    rel_parts = target.relative_to(root_resolved).parts
+                    try:
+                        if target.is_dir():
+                            if not _has_hidden_segment(rel_parts):
+                                stack.append((target, "/".join(rel_parts)))
+                        elif (
+                            target.is_file()
+                            and target.suffix.lower() == ".md"
+                            and not _has_hidden_segment(rel_parts[:-1])
+                        ):
+                            target_stat = target.stat()
+                            rel_path = "/".join(rel_parts)
+                            seen_files.setdefault(
+                                rel_path,
+                                (
+                                    target,
+                                    rel_path,
+                                    target_stat.st_mtime_ns,
+                                    target_stat.st_size,
+                                ),
+                            )
+                    except OSError:
+                        continue
+                elif stat.S_ISDIR(st.st_mode):
+                    if not entry.name.startswith("."):
+                        stack.append((Path(entry.path), f"{current_rel}/{entry.name}"))
+                elif stat.S_ISREG(st.st_mode) and entry.name.lower().endswith(".md"):
+                    rel_path = f"{current_rel}/{entry.name}"
+                    seen_files.setdefault(
+                        rel_path,
+                        (Path(entry.path), rel_path, st.st_mtime_ns, st.st_size),
+                    )
+
+    return [seen_files[key] for key in sorted(seen_files)]
+
+
 def find_note_path(vault_root: Path, note_id: str) -> Path | None:
-    """Locate an existing note by id across the four typed vault folders."""
+    """Locate an existing note by filename across typed vault folders and subfolders."""
     safe_id = validate_note_id(note_id)
     root_resolved = vault_root.resolve()
     for folder in NOTE_TYPE_FOLDERS.values():
         candidate = root_resolved / folder / f"{safe_id}.md"
-        if candidate.is_file():
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(root_resolved):
-                raise VaultMemoryError(
-                    ERR_INVALID_PATH,
-                    "Resolved note path escapes the vault root.",
-                    {"note_id": note_id, "path": str(resolved)},
-                )
-            return resolved
+        try:
+            if candidate.is_file():
+                resolved = candidate.resolve()
+                if resolved.is_relative_to(root_resolved):
+                    rel_parts = resolved.relative_to(root_resolved).parts
+                    if not _has_hidden_segment(rel_parts[:-1]):
+                        return resolved
+        except OSError:
+            continue
+    for path in iter_vault_note_files(root_resolved):
+        if path.stem == safe_id:
+            return path
     return None
 
 
 def iter_vault_note_files(vault_root: Path) -> list[Path]:
-    """Return sorted Markdown note paths across all four typed vault folders."""
-    root_resolved = vault_root.resolve()
-    files: list[Path] = []
-    for folder in NOTE_TYPE_FOLDERS.values():
-        folder_path = root_resolved / folder
-        if not folder_path.is_dir():
-            continue
-        for entry in sorted(folder_path.iterdir()):
-            if entry.is_file() and entry.suffix.lower() == ".md":
-                resolved = entry.resolve()
-                if resolved.is_relative_to(root_resolved):
-                    files.append(resolved)
-    return files
+    """Return sorted Markdown note paths recursively across all four typed vault folders."""
+    return [path for path, _, _, _ in iter_vault_note_entries(vault_root)]
 
 
 def normalize_str_list(values: list[str] | tuple[str, ...] | None) -> list[str]:

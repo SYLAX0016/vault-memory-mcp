@@ -12,7 +12,7 @@ from vault_memory_mcp.errors import ERR_CONFLICT, ERR_INVALID_INPUT, VaultMemory
 from vault_memory_mcp.vault import (
     NOTE_TYPE_FOLDERS,
     NoteRecord,
-    iter_vault_note_files,
+    iter_vault_note_entries,
     load_note_file,
     utc_now_iso,
     validate_note_type,
@@ -277,6 +277,7 @@ class VaultIndex:
         )
         self._conn: sqlite3.Connection | None = None
         self.last_sync_errors: list[dict[str, str]] = []
+        self.last_sync_duplicate_ids: dict[str, list[str]] = {}
 
     def __enter__(self) -> Self:
         self._ensure_conn()
@@ -468,15 +469,17 @@ class VaultIndex:
         ).fetchall()
         by_path: dict[str, sqlite3.Row] = {row["path"]: row for row in existing_rows}
 
-        disk_files = iter_vault_note_files(self.vault_root)
-        disk_rel_paths: dict[str, Path] = {
-            path.relative_to(self.vault_root).as_posix(): path for path in disk_files
+        disk_entries = iter_vault_note_entries(self.vault_root)
+        disk_rel_paths: dict[str, tuple[Path, int, int]] = {
+            rel_path: (path, mtime_ns, size_bytes)
+            for path, rel_path, mtime_ns, size_bytes in disk_entries
         }
 
         removed_count = 0
         indexed_count = 0
         skipped_count = 0
         skipped_errors: list[dict[str, str]] = []
+        duplicate_ids_sets: dict[str, set[str]] = {}
 
         with conn:
             for rel_path, row in by_path.items():
@@ -485,14 +488,13 @@ class VaultIndex:
                     conn.execute("DELETE FROM notes_meta WHERE id = ?", (row["id"],))
                     removed_count += 1
 
-            for rel_path, file_path in disk_rel_paths.items():
+            for rel_path, (file_path, mtime_ns, size_bytes) in disk_rel_paths.items():
                 existing = by_path.get(rel_path)
                 try:
-                    stat_res = file_path.stat()
                     if (
                         existing is not None
-                        and existing["mtime_ns"] == stat_res.st_mtime_ns
-                        and existing["size_bytes"] == stat_res.st_size
+                        and existing["mtime_ns"] == mtime_ns
+                        and existing["size_bytes"] == size_bytes
                     ):
                         skipped_count += 1
                         continue
@@ -505,7 +507,7 @@ class VaultIndex:
                         if current_sha == existing["sha256"]:
                             conn.execute(
                                 "UPDATE notes_meta SET mtime_ns = ?, size_bytes = ? WHERE id = ?",
-                                (stat_res.st_mtime_ns, stat_res.st_size, existing["id"]),
+                                (mtime_ns, size_bytes, existing["id"]),
                             )
                             skipped_count += 1
                             continue
@@ -514,6 +516,16 @@ class VaultIndex:
                     self._upsert_record_in_tx(conn, record, reject_duplicate_id_path=True)
                     indexed_count += 1
                 except (VaultMemoryError, UnicodeDecodeError, OSError) as exc:
+                    if (
+                        isinstance(exc, VaultMemoryError)
+                        and exc.code == ERR_CONFLICT
+                        and "existing_path" in exc.details
+                    ):
+                        dup_id = str(exc.details["note_id"])
+                        existing_rel = str(exc.details["existing_path"])
+                        duplicate_ids_sets.setdefault(dup_id, set()).update(
+                            (existing_rel, rel_path)
+                        )
                     if existing is not None:
                         conn.execute("DELETE FROM notes_fts WHERE id = ?", (existing["id"],))
                         conn.execute("DELETE FROM notes_meta WHERE id = ?", (existing["id"],))
@@ -525,6 +537,9 @@ class VaultIndex:
             self._set_last_sync(conn, utc_now_iso())
 
         self.last_sync_errors = skipped_errors
+        self.last_sync_duplicate_ids = {
+            nid: sorted(paths) for nid, paths in duplicate_ids_sets.items()
+        }
         summary: dict[str, Any] = {
             "indexed": indexed_count,
             "skipped": skipped_count,

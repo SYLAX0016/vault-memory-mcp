@@ -147,14 +147,28 @@ class MemoryStore:
             "skipped_errors": list(self.index.last_sync_errors),
         }
 
-    def _resolve_existing_note_path(self, safe_id: str) -> Path | None:
+    def _raise_if_duplicate_id(self, safe_id: str) -> None:
+        """Abort writes if multiple vault files claim the same note id."""
+        dup_paths = self.index.last_sync_duplicate_ids.get(safe_id)
+        if dup_paths:
+            raise VaultMemoryError(
+                ERR_CONFLICT,
+                (
+                    f"Duplicate note id {safe_id!r} found in multiple files: "
+                    f"{', '.join(dup_paths)}. Resolve duplicates before writing."
+                ),
+                {"note_id": safe_id, "paths": list(dup_paths)},
+            )
+
+    def _resolve_existing_note_path(self, safe_id: str, *, sync: bool = True) -> Path | None:
         """Locate an existing note by filename (if its id matches), else via the SQLite index."""
         direct = find_note_path(self.vault_root, safe_id)
         if direct is not None:
             direct_record = load_note_file(self.vault_root, direct)
             if direct_record.id == safe_id:
                 return direct
-        self.index.sync()
+        if sync:
+            self.index.sync()
         meta = self.index.get_note_meta(safe_id)
         if meta is None:
             return None
@@ -243,7 +257,9 @@ class MemoryStore:
         clean_links = normalize_str_list(links)
 
         with note_lock(self.vault_root, safe_id):
-            existing_path = self._resolve_existing_note_path(safe_id)
+            self.index.sync()
+            self._raise_if_duplicate_id(safe_id)
+            existing_path = self._resolve_existing_note_path(safe_id, sync=False)
             if existing_path is not None:
                 existing = load_note_file(self.vault_root, existing_path)
                 if existing.note_type != note_type:
@@ -455,7 +471,9 @@ class MemoryStore:
             )
 
         with note_lock(self.vault_root, safe_id):
-            note_path = self._resolve_existing_note_path(safe_id)
+            self.index.sync()
+            self._raise_if_duplicate_id(safe_id)
+            note_path = self._resolve_existing_note_path(safe_id, sync=False)
             if note_path is None:
                 raise VaultMemoryError(
                     ERR_NOT_FOUND,
